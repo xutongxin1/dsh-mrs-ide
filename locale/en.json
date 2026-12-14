@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "MounRiver Studio IDE bridge",
-    "description": "Bridges the open MounRiver Studio 3 project into DeepSeek Harness through a local MCP stdio bridge and registers the mrs-ide skill, so its IDE tools are available without bringing the MRS window to the foreground."
+    "description": "Bridges the open MounRiver Studio 3 project into DeepSeek Harness through a local MCP stdio bridge and registers the mrs-ide skill, including background silent builds, so its IDE tools are available without bringing the MRS window to the foreground."
   }
 }

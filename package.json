@@ -1,9 +1,9 @@
 {
   "name": "dsh-mrs-ide",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
-  "description": "DeepSeek Harness plugin and skill that bridge the open MounRiver Studio 3 project into DSH through a local stdio MCP bridge.",
+  "description": "DeepSeek Harness plugin and skill that bridge the open MounRiver Studio 3 project into DSH through a local stdio MCP bridge, with background silent builds.",
   "license": "MIT",
   "author": "xutongxin1",
   "repository": {

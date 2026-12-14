@@ -8,7 +8,8 @@
 DSH
   └─ @deepseek-ai/dsh-mcp-client（stdio 传输）
        └─ bridge/mrs_sse_bridge.py（标准 MCP stdio 服务）
-            └─ MRS 扩展宿主进程上的 mrs-ide-tools（legacy HTTP+SSE）
+            ├─ MRS 扩展宿主进程上的 mrs-ide-tools（legacy HTTP+SSE）
+            └─ 静默构建：obj/makefile → MRS 自带 make / 工具链（隐藏本地进程）
 ```
 
 DSH 内置的 `@deepseek-ai/dsh-mcp-client` 只支持 `stdio` 和 `streamable-http`，不支持 legacy SSE。桥接器在 DSH 侧模拟一个 stdio MCP 服务，再把 `tools/list` 和 `tools/call` 转发给 MRS 的 SSE 端点。
@@ -29,7 +30,7 @@ MRS 的 `mrs-ide-tools` 服务只监听 `127.0.0.1`，以 **legacy HTTP+SSE** �
 - `protocolVersion`: `2024-11-05`
 - `serverInfo`: `{"name":"mrs-ide-tools","version":"1.0.0"}`
 - capabilities: `tools`
-- 工具数量：测试时为 87 个（具体数量随 MRS 版本可能变化）
+- 工具数量：MRS 自身测试时为 87 个（具体数量随 MRS 版本可能变化）；桥接器还会在 `tools/list` 中追加本地工具 `mrs-silent-build`，DSH 侧共暴露 88 个。
 
 当前测试环境中，`/health`、`/sse`、`/message` 不需要鉴权，并且响应头带 `Access-Control-Allow-Origin: *`。因此：
 
@@ -66,7 +67,8 @@ MRS 的 IDE MCP 端口不是固定的。测试中曾观察到：
 ```
 
 - taskId 在文本里，不在结构化字段中。
-- 使用 `ide-get-task-status` 轮询，建议 ≥10 秒间隔；返回文本包含 `任务状态: success|failed|...` 和日志。
+- 使用 `ide-get-task-status` 轮询；返回文本包含 `任务状态: success|failed|...` 和日志。
+- MRS 内部任务建议 ≥10 秒间隔。桥接器自己的静默构建任务同样通过 `ide-get-task-status` 查询，但由桥接器本地任务表应答（不转发给 MRS），提交文本会注明“本地静默构建任务”，建议 2-3 秒轮询。
 - 遇到 `waiting_user` 停止轮询，等待用户在 MRS 界面确认/保存。
 - 提交任务不代表完成。
 
@@ -75,13 +77,28 @@ MRS 的 IDE MCP 端口不是固定的。测试中曾观察到：
 `bridge/mrs_sse_bridge.py`：
 
 - 标准输入/输出使用换行分隔的 JSON-RPC；stdout 仅输出 MCP 消息，日志均写 stderr。
-- 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call` 等基础方法；工具列表与调用全部转发给 MRS。
-- `initialize` 会根据客户端请求返回协议版本、`serverInfo`（`mrs-ide-bridge` 0.1.0）和简要 instructions。
+- 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call` 等基础方法；除本地工具和静默构建映射外，工具列表与调用转发给 MRS。
+- `initialize` 会根据客户端请求返回协议版本、`serverInfo`（`mrs-ide-bridge` 0.1.1）和简要 instructions。
 - 在收到 `tools/list` / `tools/call` 时再连接 MRS，避免在 DSH 尚未请求工具时占用 SSE 会话。
 - 一次只维护一个到 MRS 的 SSE 会话；连接失败时关闭会话，下次调用重新发现并连接。
 - 对 SSE 的 `endpoint` 事件做本地回环校验，拒绝非回环或非同端口的消息地址。
 - 子进程调用（`tasklist` / `netstat` / PowerShell）使用 `CREATE_NO_WINDOW`，避免弹出控制台。
+- `tools/list` 在 MRS 的 87 个工具之后追加 `mrs-silent-build`，并给 `ide-build-project` / `ide-rebuild-project` 的描述补充静默映射说明。
+- 本地任务 `mrs-silent-build`（参数：可选 `projectPath`、可选 `clean`）会立即返回一个 `task_<tool>_<ms>_<rand>` ID；后台线程执行构建并把结果保存在桥接器内存中。`ide-get-task-status` 先查本地任务表，命中则返回本地状态，否则原样转发给 MRS。
+- 兼容映射：`ide-build-project` / `ide-rebuild-project` 被调用时，桥接器先通过只读的 `ide-get-projectToOperate` 解析活动工程；若 `obj/makefile` 存在，则走本地静默构建（`ide-rebuild-project` 先 `make clean`），并返回与 MRS 类似的提交文本。`obj/makefile` 缺失或解析失败时，原样转发给 MRS（可能触发 MRS 构建界面）。`ide-build-all` 不映射。
 - 不调用 MRS CLI、窗口管理或焦点相关 API。
+
+### 5.1 静默构建实现
+
+`run_silent_build(project, clean)`（同一文件中）执行：
+
+1. 读取 `<project>/obj/makefile`，从其中的 `*-gcc` 命令解析所需工具链；在 MRS 安装目录的 `resources/app/resources/win32/components/WCH/Toolchain/*/bin` 中定位对应的编译器（支持 GCC8/12/15、ARM）。MRS 根目录优先取 `MRS_ROOT`，其次从正在运行的 MRS 进程可执行路径推导，最后回退到 `C:\MounRiver\MounRiver_Studio3`。
+2. 使用 MRS 自带的 `others/Build_Tools/Make/bin/make.exe`，并用 Git for Windows 的 `usr\bin` 补充 `cmp`、`tr`、`sort`、`mv` 等 makefile 所需工具。
+3. 子进程以 `CREATE_NO_WINDOW` 运行，`cwd=<project>/obj`；默认执行 `make -j4 all`，`clean=true` 时先执行 `make clean`。
+4. 将 stdout/stderr 合并捕获（UTF-8，替换无效字节）；任务日志只保留最后 12000 字符用于回报。成功/失败取决于 make 退出码。
+5. 若 `.cproject` 比 `obj/makefile` 新，在日志中给出 makefile 可能过期的警告；不会自行改写 makefile。`obj/makefile` 缺失时，显式 `mrs-silent-build` 直接返回 `isError`，旧工具名则回退到 MRS。
+
+该实现不调用 MRS 的构建命令（`mrs-vscode.build`），也不使用任何窗口管理 API。
 
 工具调用超时默认 60 秒（单次 HTTP 请求）；如果 MRS 工具本身是异步的，它会在超时前返回 taskId，由调用方继续轮询。
 
@@ -101,8 +118,9 @@ MRS 的 IDE MCP 端口不是固定的。测试中曾观察到：
 
 ## 7. 参考的实测覆盖
 
-- MCP `initialize` + `tools/list`：87 个工具。
+- MCP `initialize` + `tools/list`：MRS 87 个工具；桥接器暴露 88 个工具（含 `mrs-silent-build`）。
 - 只读调用：`ide-get-root-type`、`ide-get-projectToOperate`、`ide-get-installed-toolchain`、`ide-check-link-status`、多个工程属性查询和 `ide-get-template-structure`。
 - 写操作：`ide-edit` 修改工程内 `Main.c` 注释后 `ide-build-project` 编译成功（随后移除了测试注释）。
+- 静默构建：在 CH592F 测试工程上验证 `mrs-silent-build`（clean 重编）和旧名 `ide-build-project` 的静默映射均成功；构建日志包含 FLASH/RAM 统计；活动工程未被触碰。
 - 并发：3 个独立 SSE 客户端同时调用 `initialize` / `tools/list` / `ide-get-root-type` 成功。
 - 具体记录见 [VERIFICATION.md](VERIFICATION.md)。

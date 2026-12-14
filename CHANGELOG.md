@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.1 — 2026-12-15
+
+Background silent builds without bringing the MRS window forward.
+
+- Bridge (`bridge/mrs_sse_bridge.py`):
+  - Added a bridge-local `mrs-silent-build` MCP tool that builds an MRS project via its generated `obj/makefile` with MRS's bundled make/toolchain in a hidden local process (`CREATE_NO_WINDOW`), with an async task ID polled through `ide-get-task-status`.
+  - Transparently routes `ide-build-project` / `ide-rebuild-project` to the same silent make build when `obj/makefile` exists; legacy sessions keep their tool names and task-polling workflow.
+  - Resolves MRS root (`MRS_ROOT` / running process path / default), compiler toolchain from the makefile, and Git for Windows `usr\bin` for `cmp`/`tr`/`sort`/`mv`; falls back to MRS only when the makefile is missing. `ide-build-all` remains on MRS UI.
+  - Warns when `.cproject` is newer than `obj/makefile`; reports clear errors for missing makefiles, missing tools, and concurrent builds.
+- Skill, `AGENTS.md`, README and docs updated: silent builds are the default; local silent-build polling is 2-3 seconds, other MRS tasks remain at least 10 seconds; first-build/makefile requirements and fallback behavior documented.
+- Verified with the updated bridge over stdio on the CH592F test project: clean silent rebuild, legacy `ide-build-project` silent routing, missing-makefile error, remote async task forwarding, and no modification to the active CH587W project; see `docs/VERIFICATION.md`.
+
 ## 0.1.0 — 2026-12-14
 
 Initial public release.

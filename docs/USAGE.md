@@ -6,17 +6,17 @@
 
 安装并启用插件后：
 
-- DSH 中出现 MCP 服务 `mrs_ide`，它包装了当前打开的 MRS 3 工程的 `mrs-ide-tools`。
+- DSH 中出现 MCP 服务 `mrs_ide`，它包装了当前打开的 MRS 3 工程的 `mrs-ide-tools`，并额外提供后台静默构建工具 `mrs-silent-build`。
 - 原始工具名如 `ide-get-root-type` 在 DSH 中变成 `mcp__mrs_ide__ide-get-root-type`。
-- 因为工具数量较多（实测 87 个），插件使用按需加载（`toolLoading: on-demand`）。调用任何 MRS 工具前，先通过 `mcp__mrs_ide__load_tools` 加载本次需要的工具：
+- 因为工具数量较多（实测 MRS 87 个 + 桥接器 1 个，共 88 个），插件使用按需加载（`toolLoading: on-demand`）。调用任何工具前，先通过 `mcp__mrs_ide__load_tools` 加载本次需要的工具：
 
   ```json
-  {"tools": ["ide-get-root-type", "ide-get-projectToOperate", "ide-build-project"]}
+  {"tools": ["ide-get-root-type", "ide-get-projectToOperate", "mrs-silent-build", "ide-get-task-status"]}
   ```
 
 - 插件随包注册 `mrs-ide` skill，Agent 应在处理 MRS 任务前加载它。
 
-桥接器不会把 MRS 窗口切到前台，也不会调用 MRS CLI。所有操作都通过本机回环 MCP 接口完成。
+桥接器不会把 MRS 窗口切到前台，也不会调用 MRS CLI。所有 MRS 操作都通过本机回环 MCP 接口完成；编译默认由桥接器用隐藏的 `make` 进程完成，不经过 MRS 构建界面。
 
 ## 2. 工程确认（每个任务开始前）
 
@@ -40,7 +40,9 @@ MRS 中许多工程操作是异步的。典型返回：
 必须按以下方式处理：
 
 1. 从返回文本中取出 `ID:` 后面的 taskId。taskId 通常不在结构化字段里。
-2. 以**不少于 10 秒**的间隔调用 `ide-get-task-status`：
+2. 调用 `ide-get-task-status` 轮询；间隔按任务类型区分：
+   - **本地静默构建任务**（`mrs-silent-build`，或提交文本明确写着“本地静默构建任务”的 `ide-build-project` / `ide-rebuild-project`）：每 2-3 秒轮询即可。
+   - **MRS 内部任务**（提交文本仍为 MRS 默认的“查询间隔不少于 10 秒”）：间隔**不少于 10 秒**。
 
    ```json
    {"taskId": "task_ide-get-project-chipType_1797256237199_5ae08206"}
@@ -50,13 +52,13 @@ MRS 中许多工程操作是异步的。典型返回：
    - `success`：操作完成，读取日志/结果并向用户报告。
    - `failed`（或类似失败状态）：报告真实错误，停止后续依赖步骤。
    - `waiting_user`：立即停止轮询，告诉用户需在 MRS 界面完成确认（例如保存/覆盖确认），等待用户反馈。
-   - 其它中间状态：继续按至少 10 秒间隔轮询，避免高频请求；设置合理超时。
+   - 其它中间状态：继续轮询（MRS 任务至少 10 秒；本地静默构建可 2-3 秒），设置合理超时。
 4. 提交成功不等于完成。**未轮询到终态前不要向用户宣称操作完成。**
 5. 对可能有副作用的操作（编辑、编译、下载、调试等），超时或连接中断时不要自动重发；先查任务状态或询问用户。
 
 ## 4. 常用工具
 
-下表为常见工具；实际 schema、描述和完整 87 个工具列表以 DSH 加载后的 `mcp__mrs_ide__load_tools` 及工具定义为准。描述中含“耗时操作，返回 taskId，需轮询状态”的均为异步工具。
+下表为常见工具；实际 schema、描述和完整工具列表以 DSH 加载后的 `mcp__mrs_ide__load_tools` 及工具定义为准（MRS 87 个工具 + 桥接器 `mrs-silent-build`）。描述中含“耗时操作，返回 taskId，需轮询状态”的均为异步工具。
 
 | 原始工具名 | 用途 | 备注 |
 |---|---|---|
@@ -74,21 +76,23 @@ MRS 中许多工程操作是异步的。典型返回：
 | `ide-get-installed-toolchain` | 本地已安装的 WCH 工具链 | 同步返回 |
 | `ide-get-template-structure` | 本地 SDK 模板结构（创建工程时用） | 异步；返回体较大 |
 | `ide-edit` | 在 MRS 中按字符串替换编辑文件 | 异步；优先用于 MRS 工程代码修改 |
-| `ide-build-project` | 当前活动工程增量编译 | 异步 |
-| `ide-rebuild-project` | 重新编译工程 | 异步 |
-| `ide-build-all` | 编译解决方案全部工程 | 异步；仅在用户要求编译全部时使用 |
+| `mrs-silent-build` | 后台静默编译（桥接器提供） | 异步；参数 `projectPath`（可选）、`clean`（默认 false）；使用 `obj/makefile`，不弹 MRS 窗口 |
+| `ide-build-project` | 当前活动工程增量编译 | 异步；`obj/makefile` 存在时被桥接器转成静默构建 |
+| `ide-rebuild-project` | 重新编译工程 | 异步；`obj/makefile` 存在时被桥接器转成静默清空重编 |
+| `ide-build-all` | 编译解决方案全部工程 | 异步；仅在用户要求编译全部时使用；**不走静默映射**，仍使用 MRS 构建界面 |
 | `ide-download-project` | 下载/烧录工程固件 | 异步；高风险，需明确授权和 WCH-Link |
 | `ide-check-link-status` | 查询 WCH-Link 连接状态 | 同步；返回失败信息时按失败处理 |
 | `ide-check-mcu-type-match` | 检查 WCH-Link 连接的芯片与工程是否匹配 | 烧录/调试前使用 |
 | `ide-start-debug-project` / `ide-stop-debug-project` | 启动/停止硬件仿真调试 | 异步；高风险，需明确授权 |
 | `ide-debug-*` | 单步、暂停、继续、读寄存器/变量/内存/调用栈、断点等 | 需处于调试状态，且遵守工具前置条件 |
-| `ide-get-task-status` | 查询异步任务状态 | 轮询间隔不少于 10 秒 |
+| `ide-get-task-status` | 查询异步任务状态（含桥接器的本地静默构建任务） | 本地静默构建 2-3 秒；MRS 任务不少于 10 秒 |
 
 说明：
 
 - 仅查询时不要顺手编译、改代码或动硬件。
 - 写操作前先读取文件确认上下文；修改后确认磁盘内容。
 - `.cproject`、`.project` 等工程文件优先使用 MRS 专用工具，不要直接手改。
+- 静默构建依赖工程已生成的 `obj/makefile` 和 MRS 自带 make/工具链，以及 Git for Windows 的 `usr\bin`；缺少 makefile 时不会凭空生成，需要 MRS 首次构建或重新生成构建文件（可能显示 MRS 窗口）。
 - `ide-open-view`、`ide-open-project`、`ide-open-solution`、`ide-open-propertyPositon` 等会改变 MRS 界面/状态；除用户明确要求外不要调用，更不得借助窗口自动化。
 - 配套 skill 要求 `ide-edit` 失败时不要改用普通文件编辑工具绕过（除非用户明确要绕过 MRS 编辑）。
 
@@ -120,8 +124,15 @@ MRS 中许多工程操作是异步的。典型返回：
    ```
 
    轮询编辑任务至终态；检查返回日志和文件内容。MRS 会保留源文件编码与换行风格（实测 `ide-edit` 保留了 GB18030 + CRLF）。
-4. 加载 `ide-build-project`，调用并轮询。构建日志会包含警告列表和 `FLASH` / `RAM` 统计。
-5. 构建失败则停止后续下载/调试，报告错误；不要自动重试可能产生副作用的任务。
+4. 加载 `mrs-silent-build` 与 `ide-get-task-status`，调用：
+
+   ```json
+   {"clean": false}
+   ```
+
+   需要清空重编时传 `{"clean": true}`；非活动工程可同时传 `{"projectPath": "C:/path/to/project"}`。轮询到终态后检查日志中的错误、警告和 `FLASH` / `RAM` 统计。旧工具名 `ide-build-project` / `ide-rebuild-project` 在 `obj/makefile` 存在时也会自动走同样的静默构建。
+5. 若工程没有 `obj/makefile`（首次构建或配置变更后），`mrs-silent-build` 会报错；此时需要让 MRS 生成构建文件（可能弹窗），先告知用户并取得许可，或请用户在 MRS 中手动构建一次。不要用窗口自动化绕过。
+6. 构建失败则停止后续下载/调试，报告错误；不要自动重试可能产生副作用的任务。
 
 ### 5.3 下载与调试（需明确授权）
 
@@ -142,6 +153,7 @@ MRS 中许多工程操作是异步的。典型返回：
 
 - **工具调用返回 `isError` 或失败文本**：如实报告；不要将其描述为成功。
 - **`ide-edit` 失败**：停止并按返回原因报告；不要用文件工具绕过（除非用户明确要求）。
+- **静默构建报错/缺 makefile/Git 工具**：见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 的静默构建章节；不要自行改写 makefile 或改用 MRS CLI。
 - **`waiting_user`**：停止轮询，等待用户在 MRS 界面操作。
 - **找不到 WCH-Link**：属于硬件/驱动/连接问题；不要尝试软件替代方案进行烧录或调试。
 - **任务状态不明确/超时**：先查状态或询问用户，不重复提交有副作用的操作。

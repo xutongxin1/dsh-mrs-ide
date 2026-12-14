@@ -9,6 +9,7 @@
 #   - MRS_BRIDGE overrides the bridge script; otherwise the bridge is located
 #     inside this package under a DSH profile's node_modules.
 #   - MRS_IDE_MCP_PORT is forwarded to the bridge to select one MRS window.
+#   - MRS_ROOT is forwarded for silent builds in non-standard MRS installs.
 - insert:
     - id: mrs-ide-bridge
       name: '@deepseek-ai/dsh-mcp-client'
@@ -42,6 +43,7 @@
           PYTHONIOENCODING: 'utf-8'
           PYTHONUTF8: '1'
           MRS_IDE_MCP_PORT: !!js process.env.MRS_IDE_MCP_PORT || ''
+          MRS_ROOT: !!js process.env.MRS_ROOT || ''
         toolLoading: on-demand
         failOnStartupError: false
     - id: mrs-ide-skill

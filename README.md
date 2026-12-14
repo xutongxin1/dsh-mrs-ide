@@ -10,7 +10,7 @@
 
 - 一个 DSH 插件包：安装后自动注册 MCP 服务 `mrs_ide`，把当前打开的 MRS 工程的 IDE 工具暴露给 DSH。
 - 一个随插件自动注册的 skill：`mrs-ide`，说明如何确认目标工程、按需加载工具、轮询异步任务、修改代码、编译以及安全地处理下载/调试。
-- 一个可独立使用的 Python 桥接脚本：把 MRS 的 legacy HTTP+SSE MCP 服务转换为标准 MCP stdio 服务。
+- 一个可独立使用的 Python 桥接脚本：把 MRS 的 legacy HTTP+SSE MCP 服务转换为标准 MCP stdio 服务，并提供后台静默编译工具 `mrs-silent-build`。
 
 ```text
 DSH
@@ -25,8 +25,9 @@ DSH 内置的 MCP 客户端支持 `stdio` 和 `streamable-http`，而 MRS 3 当�
 ## 特性
 
 - **不抢 MRS 前台**：桥接器只访问 `127.0.0.1` 回环接口，不调用 MRS CLI、窗口激活、焦点切换或键鼠自动化。
+- **后台静默编译**：正常编译使用工程已生成的 `obj/makefile` 和 MRS 自带 make/工具链，在隐藏的本地进程中执行（`CREATE_NO_WINDOW`），不调用 MRS 的构建命令，也不会弹出或激活 MRS 窗口。`mrs-silent-build` 是显式工具；`ide-build-project` / `ide-rebuild-project` 在 makefile 存在时也会被桥接器自动转为静默构建，兼容旧流程。
 - **自动发现 MRS 端口**：优先读取 `%USERPROFILE%\.config\opencode` 下的状态/绑定文件，并以 MRS 进程的监听端口和 `/health` 探测兜底；MRS 窗口重载换端口后下次调用会自动重连。
-- **工具按需加载**：MRS 工具数量较多（实测 87 个），插件设置 `toolLoading: on-demand`，避免一次把全部 schema 塞进上下文。
+- **工具按需加载**：MRS 工具数量较多（实测 87 个，桥接器另提供 1 个 `mrs-silent-build`，共 88 个），插件设置 `toolLoading: on-demand`，避免一次把全部 schema 塞进上下文。
 - **skill 随插件安装**：安装插件后 `mrs-ide` skill 会自动出现在 DSH 的 skill 目录中；仓库里同时保留 `skills/mrs-ide/SKILL.md`，便于手工复制或其它工具使用。
 - **可移植路径**：插件启动时根据 DSH profile 目录自动定位随包桥接脚本；也支持用环境变量覆盖 Python、桥接脚本和 MRS 端口。
 
@@ -34,6 +35,7 @@ DSH 内置的 MCP 客户端支持 `stdio` 和 `streamable-http`，而 MRS 3 当�
 
 - Windows（MRS 3 与桥接器当前只支持 Windows）。
 - **MounRiver Studio 3** 正在运行，并已打开要操作的工程。当前验证环境为 MRS 3.0.0。
+- **Git for Windows**（静默构建需要其 `usr\bin` 中的 `cmp`/`tr`/`sort`/`mv` 等工具；桥接器会自动探测常见路径）。工程必须至少成功构建过一次，以生成 `obj/makefile`。
 - **DeepSeek Harness** 支持插件/profile 的版本；当前验证版本为 **0.3.0-rc.2**。插件的 `engines.dsh` 设置为 `^0.3.0-rc.2`。
 - Python 解释器：默认使用 MRS 自带 Python：
   `C:\MounRiver\MounRiver_Studio3\resources\app\resources\win32\components\WCH\Others\Python\default\python.exe`
@@ -92,7 +94,7 @@ dsh plugin --profile desktop add github:xutongxin1/dsh-mrs-ide
 - 使用前先加载所需工具，例如：
 
 ```json
-{"tools": ["ide-get-root-type", "ide-get-projectToOperate", "ide-build-project"]}
+{"tools": ["ide-get-root-type", "ide-get-projectToOperate", "mrs-silent-build", "ide-get-task-status"]}
 ```
 
 调用方式为 `mcp__mrs_ide__ide-get-root-type` 等。
@@ -107,14 +109,15 @@ dsh plugin --profile desktop add github:xutongxin1/dsh-mrs-ide
 
 > 编译当前 MRS 工程并检查警告。
 
-Agent 会使用 `mrs-ide` skill 的流程：先确认根类型与当前工程，再按需加载 MRS 工具、调用并轮询异步任务。
+Agent 会使用 `mrs-ide` skill 的流程：先确认根类型与当前工程，再按需加载 MRS 工具、调用并轮询异步任务。编译默认走静默构建，不会弹出 MRS 窗口。
 
 关键规则（完整版见 [skills/mrs-ide/SKILL.md](skills/mrs-ide/SKILL.md)）：
 
 - 工程任务开始前先调用 `ide-get-root-type`，再用 `ide-get-projectToOperate` 确认当前工程路径。
-- 多数工程类工具只返回一段包含 `taskId` 的文本；必须用 `ide-get-task-status` 轮询，间隔不少于 10 秒，直到 `success` / `failed`。
+- 多数工程类工具只返回一段包含 `taskId` 的文本；必须用 `ide-get-task-status` 轮询到 `success` / `failed`。本地静默构建任务可每 2-3 秒轮询；MRS 内部任务间隔不少于 10 秒（提交文本会说明）。
 - 返回 `waiting_user` 时立即停止轮询，告诉用户在 MRS 界面完成确认。
-- 修改工程源码使用 `ide-edit`，编译使用 `ide-build-project`；两者均有异步任务。
+- 修改工程源码使用 `ide-edit`；编译默认使用 `mrs-silent-build`（可传 `clean: true` 做清空重编）。`ide-build-project` / `ide-rebuild-project` 在 `obj/makefile` 存在时会被桥接器自动转为相同的后台静默构建。
+- 静默构建需要工程已有 `obj/makefile`。首次构建或修改工程构建配置后，需要 MRS 重新生成 makefile；此时 `mrs-silent-build` 会明确报错，旧工具名则会回退到 MRS 构建并可能显示 MRS 窗口。详见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
 - **不要把 MRS 窗口切到前台，不要使用 MRS CLI、窗口自动化或键鼠脚本。**
 - 烧录、擦除、读保护、启动/停止调试必须获得用户明确授权，并先检查 WCH-Link。
 
@@ -135,6 +138,7 @@ Agent 会使用 `mrs-ide` skill 的流程：先确认根类型与当前工程，
 | `MRS_PYTHON` | MRS 自带 Python 的完整路径 | MRS 3 默认安装路径下的 Python |
 | `MRS_BRIDGE` | `mrs_sse_bridge.py` 的完整路径 | 自动在 `%USERPROFILE%\.dsh\profiles\*\node_modules\dsh-mrs-ide\bridge\` 下查找 |
 | `MRS_IDE_MCP_PORT` | 强制指定 MRS IDE MCP 端口（多窗口时使用） | 自动发现（状态文件 + 进程监听端口 + `/health` 验证） |
+| `MRS_ROOT` | 非默认安装路径的 MRS 根目录（静默构建用） | 从正在运行的 MRS 进程路径自动探测，回退到 `C:\MounRiver\MounRiver_Studio3` |
 
 > 环境变量需要让 **DSH Host 进程**看得到；只在已运行会话的 shell 中临时设置不一定生效。最可靠的方式是以用户环境变量形式设置后完整重启 DSH，或在安装包的 `cordis.patch.yml` 中修改默认值。
 
@@ -146,9 +150,10 @@ Agent 会使用 `mrs-ide` skill 的流程：先确认根类型与当前工程，
 
 - 桥接器只连接 `127.0.0.1` 上属于 MRS 进程的端口；不监听网络端口，但 MRS 自身的 `mrs-ide-tools` 当前没有鉴权且带 CORS `*`，请勿将其暴露到局域网或公网。
 - MRS 的 `mrs-ide-tools` 属于未公开内部接口，可能随 MRS 升级改变；本仓库不隶属于 WCH / MounRiver / DeepSeek，也不保证 MRS 版本兼容性。
+- 静默构建使用工程现有的 `obj/makefile`。若 `.cproject` 比 makefile 新，桥接器会在构建日志中警告 makefile 可能过期；此时仍会使用旧 makefile 构建，请在 MRS 中重新生成构建文件后再依赖结果。首次构建或 `obj/makefile` 缺失时，`ide-build-project` / `ide-rebuild-project` 会回退到 MRS 构建（可能弹窗）；`mrs-silent-build` 会明确报错而不触碰 MRS 界面。
 - 烧录、擦除、读保护、调试等会改变硬件状态的操作必须由用户明确要求；不要自动化执行。
 - 不要同时让 DSH 与 MRS 内置 Agent 操作同一工程/调试会话；可能发生状态竞争。
-- 当前版本已用 CH592F 工程验证只读查询、`ide-edit` 和 `ide-build-project`；下载/调试需要 WCH-Link，未在本次验证中执行。
+- 当前版本已用 CH592F 工程验证只读查询、`ide-edit`、MRS 构建和后台静默构建；下载/调试需要 WCH-Link，未在本次验证中执行。
 - 本插件不会自动重启 MRS、切换 MRS 当前工程或把 MRS 窗口带到前台。
 
 ## 目录
@@ -163,7 +168,7 @@ dsh-mrs-ide/
 ├── cordis.patch.yml           # MCP client row + skill row
 ├── index.js                   # 注册随包 mrs-ide skill
 ├── bridge/
-│   ├── mrs_sse_bridge.py      # stdio ↔ MRS legacy SSE 桥接器
+│   ├── mrs_sse_bridge.py      # stdio ↔ MRS legacy SSE 桥接器 + 静默构建
 │   └── requirements.txt
 ├── skills/mrs-ide/SKILL.md    # 操作规范（插件会自动注册）
 ├── locale/{en,zh}.json
@@ -178,21 +183,21 @@ dsh-mrs-ide/
 
 ## 其它 MCP 宿主
 
-`bridge/mrs_sse_bridge.py` 是标准 MCP stdio 服务，也可以直接被其它支持启动 stdio MCP 服务的宿主使用：
+`bridge/mrs_sse_bridge.py` 是标准 MCP stdio 服务（自带 `mrs-silent-build` 工具），也可以直接被其它支持启动 stdio MCP 服务的宿主使用：
 
 ```powershell
 & "C:\MounRiver\MounRiver_Studio3\resources\app\resources\win32\components\WCH\Others\Python\default\python.exe" `
   -u "C:\path\to\dsh-mrs-ide\bridge\mrs_sse_bridge.py"
 ```
 
-它实现了 `initialize`、`ping`、`tools/list`、`tools/call`，并把工具调用转发给当前 MRS 工程。对于非 DSH 宿主，需要自行把 `mrs-ide` skill 中的 `mcp__mrs_ide__*` 名称和任务轮询规则适配到该宿主的工具命名。
+它实现了 `initialize`、`ping`、`tools/list`、`tools/call`，把 MRS 工具调用转发给当前工程，并额外暴露本地静默构建工具 `mrs-silent-build`。对于非 DSH 宿主，需要自行把 `mrs-ide` skill 中的 `mcp__mrs_ide__*` 名称和任务轮询规则适配到该宿主的工具命名。
 
 ## 版本与验证
 
-- 插件版本：`0.1.0`
+- 插件版本：`0.1.1`
 - 已验证 DSH：`0.3.0-rc.2`
 - 已验证 MRS：3.0.0（CH592F 工程）
-- 验证日期：2026-12-14
+- 验证日期：2026-12-15
 - 详细记录见 [docs/VERIFICATION.md](docs/VERIFICATION.md)。
 
 ## License

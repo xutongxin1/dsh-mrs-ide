@@ -1,7 +1,8 @@
 # 验证记录
 
-验证日期：2026-12-14  
-环境：Windows；MounRiver Studio 3（3.0.0）；DeepSeek Harness `0.3.0-rc.2`；CH592F 测试工程。
+验证日期：2026-12-14（v0.1.0）；2026-12-15（v0.1.1 静默构建）
+
+环境：Windows；MounRiver Studio 3（3.0.0；当前工程 `obj/makefile` 头部为 `MRS Version: 3.1.0`）；DeepSeek Harness `0.3.0-rc.2`；CH592F 测试工程。当前活动工程为 CH587W（路径从略），在 v0.1.1 验证中仅做只读查询/路径探测。
 
 ## 已验证
 
@@ -26,7 +27,7 @@
 |---|---|
 | `mcp__mrs_ide__load_tools` | 按需加载工具成功 |
 | `ide-get-root-type` | 单工程 CH592F |
-| `ide-get-projectToOperate` | 返回 `C:\Users\xtx\mounriver-studio-projects\CH592F` |
+| `ide-get-projectToOperate` | 返回 CH592F 测试工程路径 |
 | `ide-get-project-chipType` | 异步任务成功，CH592F |
 | `ide-get-projectStructure` | 异步任务成功，返回工程逻辑树 |
 | `ide-get-project-basic-property` | 异步任务成功 |
@@ -66,6 +67,36 @@
 
 验证后已卸载临时 bundle 并清理测试文件。生产版 `SKILL.md` 的 frontmatter 也已用相同解析逻辑单独验证，能正确解析 `name` 与 `description`。
 
+### 5. 后台静默构建与工具映射（v0.1.1）
+
+通过直接启动更新后的 `bridge/mrs_sse_bridge.py`（stdio JSON-RPC）在 CH592F 测试工程上验证。MRS 使用当前运行的 3.0.0 实例；活动 CH587W 工程在测试期间未被构建：
+
+| 检查 | 结果 |
+|---|---|
+| `initialize` | `serverInfo: mrs-ide-bridge / 0.1.1` |
+| `tools/list` | 88 个工具：MRS 87 个 + 桥接器 `mrs-silent-build`；`ide-build-project` / `ide-rebuild-project` 描述包含静默映射说明 |
+| `mrs-silent-build`（CH592F，`clean: true`） | 返回 taskId；轮询 `running` → `success`；日志含 `make clean` / `make all`；`FLASH 2820 B`、`RAM 2728 B` |
+| `ide-build-project`（CH592F，测试时传入可选 `projectPath`） | 被路由到静默 make；taskId 前缀 `task_ide-build-project_`；轮询 `success` |
+| `mrs-silent-build` 指向无 makefile 的临时目录 | 返回 `isError` 和缺 makefile 说明，不触碰 MRS 界面、不自动回退 |
+| MRS 远程异步任务 `ide-get-project-chipType`（活动工程） | 提交 taskId 并经 `ide-get-task-status` 正确转发；`pending` → `success`，结果 `CH587W`（验证本地任务表未命中时仍转发 MRS） |
+| 活动工程解析（`ide-get-projectToOperate`） | 成功解析到当前 CH587W 工程（路径从略）；`obj/makefile` 存在 |
+| 工具链/环境探测 | CH592F → GCC8 `riscv-none-embed-gcc`；当前活动工程（CH587W）→ GCC12 `riscv-wch-elf-gcc`；MRS make 与 Git `usr\bin` 均定位成功 |
+| 活动工程是否被测试改动 | `CH587W.elf` 修改时间前后一致；未执行活动工程构建 |
+
+静默构建不调用 MRS 的 `mrs-vscode.build` 或其它界面命令；make 子进程使用 `CREATE_NO_WINDOW` 在后台运行。测试期间未使用窗口激活、焦点切换或键鼠自动化，桥接器仅连接 MRS 回环 SSE 进行工具发现和只读查询。
+
+说明：本轮未做屏幕录制/人工目视的“无弹窗”断言，也未在大型的 CH587W 活动工程上执行完整静默构建（避免干扰用户当前工作）；“无窗口”结论来自不调用 MRS 构建界面和隐藏子进程实现，实际体感需用户确认。
+
+### 6. DSH 安装态端到端验证（v0.1.1）
+
+将 v0.1.1 的桥接器与 skill 同步到当前 DSH profile 实际使用的本地原型插件（`@local/dsh-mrs-ide`）及用户级 `mrs-ide` skill，并重载 MCP 服务：
+
+- bridge 进程在 2026-12-15 02:05:35 以新代码重新启动；DSH 重新载入的 MCP instructions 与 `tools/list` 均包含 `mrs-silent-build` 和旧构建工具的静默映射说明（共 88 个工具）。
+- 通过 DSH 原生工具 `mcp__mrs_ide__load_tools` 加载 `mrs-silent-build`、`ide-get-task-status`。
+- 通过 `mcp__mrs_ide__mrs-silent-build` 对 CH592F 测试工程发起一次编译（先 `touch` 了 `User/Main.c` 以强制重编）：返回本地 taskId；轮询 `mcp__mrs_ide__ide-get-task-status` 直接返回 `success`，日志包含 `FLASH 2820 B`、`RAM 2728 B`；`Main.o` 与 `CH592F.elf` 时间戳更新为 02:05:59 / 02:06:00。
+- 验证期间活动 CH587W 工程的 `CH587W.elf` 修改时间仍为 01:39:10（未被测试构建触碰）。
+- 同步后的用户级 skill 描述在 DSH skill 目录中变为包含 silent background builds 的新版本。
+
 ## 未验证 / 已知边界
 
 - **未做硬件烧录和调试**：测试时 `ide-check-link-status` 报告未找到 WCH-Link；没有执行下载、擦除、读保护、启动调试等操作。相关流程只写入 skill/文档，未做真实硬件验收。
@@ -74,7 +105,11 @@
 - **未验证非默认 MRS 安装路径**：默认 MRS Python 路径已测试；可通过 `MRS_PYTHON` 覆盖，但未对其它路径做实测。
 - **未验证 Web profile 或自定义 DSH_HOME**：仅在 Desktop profile 上安装验证。
 - **未验证所有 87 个工具**：覆盖了常用只读查询、工程结构/属性、编辑、编译；新建工程、下载、调试、驱动/外部工具、属性写入等未逐一验证。
+- **未在活动 CH587W 工程上执行静默构建**：v0.1.1 的实际构建测试只在 CH592F 测试工程上进行；当前活动 CH587W 工程仅验证了活动工程解析、makefile 存在性与 GCC12 工具链探测，避免测试编译干扰用户正在进行的工程。
+- **未端到端触发旧工具名缺 makefile 时的 MRS 回退路径**：为不在用户工作时弹出 MRS 窗口，本轮只验证了“显式 `mrs-silent-build` 缺 makefile 报错”和“有 makefile 时旧工具名静默映射”；缺 makefile 时 `ide-build-project`/`ide-rebuild-project` 转发 MRS 的行为由代码与日志实现，未实际触发。
+- **未做人工目视/屏幕录制的无弹窗验证**：已确认静默构建不调用 MRS 构建命令、子进程使用 `CREATE_NO_WINDOW`，但未对屏幕窗口变化做自动捕获；需用户实际使用确认。
 - **未验证 MRS 版本兼容范围**：只在 MRS 3.0.0 上测试。MRS 内部协议未公开，升级后可能变化。
+- **GitHub 发布包 0.1.1 未在当前 profile 重新安装**：安装态端到端验证使用的是同步了同一份 bridge/skill 的本地原型插件；发布包的 `engines.dsh`、自动 skill 注册与可移植路径在 v0.1.0 已用临时副本验证，v0.1.1 的改动不影响这些路径解析逻辑。
 - **未验证 GitHub 直接安装和 DSH CLI 安装命令**：本次只验证了通过 DSH `plugin_manager` 安装本地目录；CLI/UI/GitHub 规格的安装方式取决于用户 DSH 版本。
 - **未验证多客户端同时写入**：并发测试只覆盖独立只读请求；同一工程的并行写操作应避免。
 
