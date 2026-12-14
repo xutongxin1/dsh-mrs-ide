@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "MounRiver Studio IDE 桥接",
+    "description": "通过本地 MCP stdio 桥接把当前 MounRiver Studio 3 工程接入 DeepSeek Harness，并注册 mrs-ide skill，可在不把 MRS 窗口切到前台的情况下使用其 IDE 工具。"
+  }
+}

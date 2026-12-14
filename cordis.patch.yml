@@ -1,0 +1,48 @@
+# DSH entry list for dsh-mrs-ide.
+#
+# The bridge row reuses the official DSH MCP client over stdio and points it at
+# the Python bridge shipped in this package. The skill row registers the
+# bundled `mrs-ide` skill with the DSH skill registry.
+#
+# Paths are resolved at mount time:
+#   - MRS_PYTHON overrides the Python interpreter; otherwise standard MRS 3 path.
+#   - MRS_BRIDGE overrides the bridge script; otherwise the bridge is located
+#     inside this package under a DSH profile's node_modules.
+#   - MRS_IDE_MCP_PORT is forwarded to the bridge to select one MRS window.
+- insert:
+    - id: mrs-ide-bridge
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: mrs_ide
+        transport: stdio
+        command: !!js process.env.MRS_PYTHON || 'C:/MounRiver/MounRiver_Studio3/resources/app/resources/win32/components/WCH/Others/Python/default/python.exe'
+        args:
+          - '-u'
+          - !!js >-
+              (() => {
+                const fs = process.getBuiltinModule('node:fs');
+                const path = process.getBuiltinModule('node:path');
+                const home = process.env.USERPROFILE || process.env.HOME || '';
+                const bases = [process.env.DSH_HOME, path.join(home, '.dsh')].filter(Boolean);
+                const candidates = [process.env.MRS_BRIDGE];
+                for (const base of bases) {
+                  const profilesDir = path.join(base, 'profiles');
+                  try {
+                    for (const profile of fs.readdirSync(profilesDir)) {
+                      candidates.push(path.join(profilesDir, profile, 'node_modules', 'dsh-mrs-ide', 'bridge', 'mrs_sse_bridge.py'));
+                    }
+                  } catch {}
+                  candidates.push(path.join(profilesDir, 'desktop', 'node_modules', 'dsh-mrs-ide', 'bridge', 'mrs_sse_bridge.py'));
+                  candidates.push(path.join(profilesDir, 'web', 'node_modules', 'dsh-mrs-ide', 'bridge', 'mrs_sse_bridge.py'));
+                }
+                return candidates.filter(Boolean).find((candidate) => fs.existsSync(candidate)) || '';
+              })()
+        env:
+          PYTHONUNBUFFERED: '1'
+          PYTHONIOENCODING: 'utf-8'
+          PYTHONUTF8: '1'
+          MRS_IDE_MCP_PORT: !!js process.env.MRS_IDE_MCP_PORT || ''
+        toolLoading: on-demand
+        failOnStartupError: false
+    - id: mrs-ide-skill
+      name: './index.js'
