@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "MounRiver Studio IDE 桥接",
-    "description": "通过本地 MCP stdio 桥接把当前 MounRiver Studio 3 工程接入 DeepSeek Harness，并注册 mrs-ide skill；默认使用 MRS 自身构建流程，并可通过 MRS 的 Notification 进度设置避免构建进度窗口抢前台。"
+    "description": "通过本地 MCP stdio 桥接把一个或多个 MounRiver Studio 3 窗口接入 DeepSeek Harness，发现 .wvproj 工程并建立工程/MRS 实例/SSE 映射以支持多芯片多板子调试，注册 mrs-ide skill；默认使用 MRS 自身构建流程，并可通过 MRS 的 Notification 进度设置避免构建进度窗口抢前台。"
   }
 }

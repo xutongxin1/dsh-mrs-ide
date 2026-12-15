@@ -5,7 +5,7 @@
 ## 1. 前置条件
 
 - Windows 10/11。
-- MounRiver Studio 3（MRS 3）已安装并已打开要操作的工程。
+- MounRiver Studio 3（MRS 3）已安装并已打开要操作的工程。多芯片/多板子时，建议每个目标工程单独开一个 MRS 窗口，以获得严格的工程 ↔ MRS 实例 ↔ SSE 一一对应。
 - 建议的 MRS 设置：将 `mrsplugin.build.progressbarType` 设为 `Notification`（默认的 `Progress Window` 会在编译时创建独立进度窗口）。插件不会自动修改该设置。
 - `mrs-silent-build` 兼容工具已弃用（DEPRECATED），不要使用；默认的 MRS 构建不需要为其准备 makefile、Git for Windows 或额外工具链。
 - DeepSeek Harness 已安装，且当前版本支持 profile 插件。当前验证版本：**DSH 0.3.0-rc.2**。
@@ -23,7 +23,7 @@
   ```
 
   如果 MRS 安装位置不同，先确认 Python 实际路径，并按第 4 节设置 `MRS_PYTHON`。
-- 可选的烧录/调试条件：WCH-Link / WCH-LinkE 已连接，驱动已安装。仅查看、编辑、编译工程不需要。
+- 可选的烧录/调试条件：WCH-Link / WCH-LinkE 已连接，驱动已安装；多板调试时每块板子需要对应探针，并由用户确认每个 MRS 窗口/工程使用的探针。仅查看、编辑、编译工程不需要。
 
 ## 2. 获取仓库
 
@@ -97,28 +97,34 @@ Copy-Item "C:\path\to\dsh-mrs-ide\skills\mrs-ide\SKILL.md" "$env:USERPROFILE\.ds
 |---|---|---|
 | `MRS_PYTHON` | 带 `requests` 的 Python 解释器完整路径 | `C:/MounRiver/MounRiver_Studio3/resources/app/resources/win32/components/WCH/Others/Python/default/python.exe` |
 | `MRS_BRIDGE` | `mrs_sse_bridge.py` 的完整路径 | 自动扫描 `%USERPROFILE%\.dsh\profiles\*\node_modules\dsh-mrs-ide\bridge\mrs_sse_bridge.py`，也检查 `DSH_HOME` 下的 profiles |
-| `MRS_IDE_MCP_PORT` | 强制指定 MRS IDE MCP 端口 | 自动发现（状态文件 + MRS 进程监听端口 + `/health` 验证） |
+| `MRS_IDE_MCP_PORTS` | 可选的逗号分隔 MRS IDE MCP SSE 端口列表，限制只发现/使用这些端口（如 `52053,52110`） | 自动发现（状态/绑定文件 + MRS 进程监听端口 + `/health` 校验） |
+| `MRS_IDE_MCP_PORT` | 旧的单实例端口限制；只发现/使用一个 MRS 窗口 | 自动发现；多 MRS 场景请勿设置 |
+| `MRS_OPENCODE_CONFIG_DIR` | 可选，覆盖 `%USERPROFILE%\.config\opencode`（状态与 `mcp-bind` 目录） | 默认用户目录下的 `.config\opencode` |
 | `MRS_ROOT` | 非默认安装路径的 MRS 根目录（仅已弃用的 `mrs-silent-build` 兼容工具使用） | 从正在运行的 MRS 进程路径自动探测，回退 `C:\MounRiver\MounRiver_Studio3` |
 
 也可以直接编辑安装后包中的 `cordis.patch.yml`，把默认路径/端口写死。注意：从 GitHub 或插件市场重新安装/更新插件时，该文件可能被覆盖；长期配置建议使用环境变量。
 
 关于环境变量的一个实测注意点：在本次测试的 DSH Desktop 0.3.0-rc.2 中，DSH Host 的 `!!js` 求值上下文可访问 `USERPROFILE`，但不一定包含 `DSH_PROFILE_DIR` 等 DSH 变量。因此插件的桥接脚本定位使用 `USERPROFILE`/`DSH_HOME` 扫描 profiles 目录，而不是依赖 `DSH_PROFILE_DIR`。
 
-多窗口 MRS：桥接器发现多个候选 MRS IDE MCP 端口时会报错并列出端口。将 `MRS_IDE_MCP_PORT` 设为要操作窗口的端口后重载插件。获取端口的方法见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。
+多窗口 MRS（v0.2.0+）：**不需要**再设置 `MRS_IDE_MCP_PORT` 或重载插件。打开多个 MRS 窗口后，在 DSH 中调用 `mrs-discover` 获取 `instances`/`mappings`，然后对每次 MRS 工具调用传 `mrsTarget`（推荐 `instanceId`，如 `mrs-52053`）。若之前为单窗口设置过 `MRS_IDE_MCP_PORT`，多实例使用前请移除，否则桥接器会只发现该端口对应的一个实例。
+
+`mrs-discover` 默认扫描活动工程目录、MRS 最近工作区、`mcp-bind` 目录、`%USERPROFILE%\mounriver-studio-projects`；其它目录可在调用时通过 `roots` 传入。详细流程和 `mrsTarget` 规则见 [MULTI_MRS.md](MULTI_MRS.md)。
 
 ## 5. 安装后检查
 
-1. 确认 MRS 已经运行并打开了目标工程（建议先打开 MRS，再启动/重载 DSH）。
+1. 确认 MRS 已经运行并打开了目标工程（建议先打开 MRS，再启动/重载 DSH）。多窗口时确认哪个窗口打开了哪个工程。
 2. 在 DSH 中确认 MCP 服务 `mrs_ide` 已连接。它的工具是按需加载的；先调用 `mcp__mrs_ide__load_tools`，例如：
 
    ```json
-   {"tools": ["ide-get-root-type", "ide-get-projectToOperate", "ide-get-installed-toolchain"]}
+   {"tools": ["mrs-discover", "ide-get-root-type", "ide-get-projectToOperate", "ide-get-installed-toolchain"]}
    ```
 
-   然后调用 `mcp__mrs_ide__ide-get-root-type`、`mcp__mrs_ide__ide-get-projectToOperate`。
+   然后调用 `mcp__mrs_ide__mrs-discover`（可带 `roots`），确认 `instances`、`mappings`（工程 ↔ MRS 实例 ↔ SSE）、`unmappedProjects` 和 `warnings`。再对目标带 `mrsTarget` 调用 `ide-get-root-type` / `ide-get-projectToOperate` 核对工程路径；单实例也可不带 `mrsTarget`。
 3. 确认 skill 目录中有 `mrs-ide`。
 4. 只读验证通过后，再进行任何用户要求的编辑/编译/下载操作。
 5. 编译前确认 MRS 设置 `mrsplugin.build.progressbarType` 为 `Notification`；若用户授权测试编译，加载 `ide-build-project` 与 `ide-get-task-status`，应走 MRS 原构建流程。若编译时窗口跳到前台，参考 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 第 8 节。
+
+多实例只读验证要点：两个以上 MRS 窗口时，`mrs-discover` 应为每个窗口给出一条 `instances` 记录；单工程窗口应在 `mappings` 中呈现工程 ↔ 实例 ↔ SSE 对应关系；不带 `mrsTarget` 且无路径参数的调用应返回“Multiple MRS instances”错误，而不是随机选一个窗口。详见 [MULTI_MRS.md](MULTI_MRS.md)。
 
 ## 6. 卸载
 

@@ -5,7 +5,9 @@
 The official DeepSeek Harness MCP client supports stdio and Streamable HTTP.
 MounRiver Studio 3 (MRS) exposes its ``mrs-ide-tools`` MCP server only through
 legacy HTTP+SSE.  This process is a standard MCP server over stdio for DSH and
-forwards tools/list and tools/call to the currently running MRS instance.
+forwards tools/list and tools/call to one or more running MRS instances.  The
+bridge discovers MRS windows/SSE endpoints and maps open projects (including
+``.wvproj`` files) to instances so callers can address each one with mrsTarget.
 
 The bridge only talks to loopback HTTP endpoints that belong to an MRS process.
 It also retains a DEPRECATED local-make compatibility tool (mrs-silent-build);
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import html
 import json
 import os
 import re
@@ -27,17 +30,21 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import requests
 
 SERVER_NAME = "mrs-ide-bridge"
-SERVER_VERSION = "0.1.3"
+SERVER_VERSION = "0.2.0"
 LOCAL_HOST = "127.0.0.1"
 MRS_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_REQUEST_TIMEOUT = 60.0
+TARGET_PROP = "mrsTarget"
+MRS_DISCOVER_TOOL = "mrs-discover"
 SILENT_BUILD_TOOL = "mrs-silent-build"
 BUILD_OUTPUT_LIMIT = 12000
 SILENT_BUILD_POLL_HINT = (
@@ -75,21 +82,71 @@ SILENT_BUILD_TOOL_DEF = {
         },
     },
 }
+TARGET_SCHEMA_PROP = {
+    "type": "string",
+    "description": (
+        "Optional MRS instance selector from mrs-discover: instanceId (e.g. "
+        "mrs-52053), SSE port, endpoint URL, project directory, .wvproj path, or "
+        "unique project name. Required on every MRS tool call when multiple MRS "
+        "instances are open (unless the bridge can infer it from a project/file "
+        "path argument or a recorded task ID). Ignored for mrs-discover."
+    ),
+}
+MRS_DISCOVER_TOOL_DEF = {
+    "name": MRS_DISCOVER_TOOL,
+    "description": (
+        "Discover running MounRiver Studio 3 (MRS) instances, their SSE endpoints "
+        "and windows, active projects, and .wvproj project files, and produce the "
+        "project <-> MRS instance <-> SSE mapping. Call this before multi-MRS or "
+        "multi-chip/multi-board work. Optionally pass extra `roots` to scan for "
+        ".wvproj files; known MRS workspaces, active project folders and the "
+        "default MRS projects folder are scanned automatically. Read-only; it "
+        "queries active projects but does not switch projects, download, debug or "
+        "focus windows. Use the returned instanceId, project path or .wvproj path "
+        "as `mrsTarget` in subsequent tool calls."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "roots": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Optional absolute directories to scan for .wvproj files, in "
+                    "addition to known MRS workspaces and active projects."
+                ),
+            },
+            "maxDepth": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 6,
+                "description": (
+                    "Directory depth limit for .wvproj scanning. Default: 3."
+                ),
+            },
+        },
+    },
+}
 
 INSTRUCTIONS = (
-    "These tools control the currently open MounRiver Studio 3 (MRS) project "
-    "through its local IDE MCP service. Establish the active project with "
-    "ide-get-root-type and ide-get-projectToOperate before project operations. "
-    "Use ide-build-project and ide-rebuild-project to run MRS's own build flow. "
-    "If the user wants to avoid MRS's separate build progress window, they can "
-    "set mrsplugin.build.progressbarType to Notification in MRS settings. "
-    "mrs-silent-build is DEPRECATED and retained only for backward compatibility; "
-    "do not use it. Build tools return an asynchronous task ID; poll "
-    "ide-get-task-status until success or failed, and stop polling if it reports "
-    "waiting_user. MRS tasks should be polled at intervals of at least 10 "
-    "seconds. Do not bring the MRS window to the foreground or use OS-level "
-    "window focus commands. Do not flash, erase, or start debugging without "
-    "explicit user permission."
+    "These tools control one or more running MounRiver Studio 3 (MRS) windows "
+    "through their local IDE MCP services. Start with mrs-discover to list running "
+    "MRS instances, their SSE endpoints, active/known .wvproj projects and the "
+    "project <-> instance <-> SSE mapping. When more than one MRS instance is "
+    "running, pass mrsTarget on every MRS tool call (instanceId such as mrs-52053, "
+    "port, endpoint, project path, .wvproj path, or unique project name from "
+    "mrs-discover); mrsTarget is required unless the target can be inferred from a "
+    "project/file path argument or a recorded task ID. For a single MRS instance, "
+    "mrsTarget may be omitted. Use ide-build-project and ide-rebuild-project to "
+    "run MRS's own build flow; set mrsplugin.build.progressbarType to Notification "
+    "in MRS settings to avoid the separate build-progress window. mrs-silent-build "
+    "is DEPRECATED and retained only for backward compatibility; do not use it. "
+    "Build and debug tools return asynchronous task IDs; poll ide-get-task-status "
+    "(task IDs are remembered per instance) until success or failed, and stop "
+    "polling if it reports waiting_user. MRS tasks should be polled at intervals "
+    "of at least 10 seconds. Do not bring MRS windows to the foreground or use "
+    "OS-level window focus commands. Do not flash, erase, or start debugging "
+    "without explicit user permission."
 )
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -413,12 +470,94 @@ def _mrs_process_ids() -> set[int]:
     return pids
 
 
-def _netstat_listener_ports(pids: set[int]) -> set[int]:
+# ---------------------------------------------------------------------------
+# Multi-instance discovery (MRS windows <-> SSE endpoints <-> .wvproj projects)
+# ---------------------------------------------------------------------------
+
+MRS_SCAN_SKIP_DIRS = {
+    ".git",
+    ".svn",
+    ".hg",
+    ".mrs",
+    ".vs",
+    ".vscode",
+    ".idea",
+    "__pycache__",
+    ".cache",
+    "node_modules",
+    "obj",
+    "build",
+    "dist",
+}
+MRS_SCAN_LIMIT = 500
+MRS_TASK_ID_RE = re.compile(r"task_[A-Za-z0-9_-]+")
+
+
+def _json_items(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    if isinstance(value, dict):
+        return [value]
+    return []
+
+
+def _mrs_process_info() -> dict[str, Any]:
+    """Return MRS process ancestry and main-window titles (best effort)."""
+    info: dict[str, Any] = {
+        "process_ids": set(),
+        "parents": {},
+        "window_titles": {},
+    }
+    script = (
+        "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
+        "$procs=@(Get-CimInstance Win32_Process -Filter \"Name='MounRiver Studio 3.exe'\" "
+        "-ErrorAction SilentlyContinue | Select-Object ProcessId,ParentProcessId);"
+        "$wins=@(Get-Process -Name 'MounRiver Studio 3' -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.MainWindowTitle } | Select-Object Id,MainWindowTitle);"
+        "@{processes=$procs; windows=$wins} | ConvertTo-Json -Compress -Depth 4"
+    )
+    try:
+        proc = _run_hidden(
+            [_powershell_executable(), "-NoProfile", "-NonInteractive", "-Command", script],
+            timeout=12,
+        )
+        raw = _decode_process_output(proc).strip()
+        start, end = raw.find("{"), raw.rfind("}")
+        if start >= 0 and end > start:
+            data = json.loads(raw[start : end + 1])
+        else:
+            data = {}
+    except Exception:
+        data = {}
+    for item in _json_items(data.get("processes")):
+        try:
+            pid = int(item.get("ProcessId"))
+        except (TypeError, ValueError):
+            continue
+        info["process_ids"].add(pid)
+        try:
+            info["parents"][pid] = int(item.get("ParentProcessId") or 0)
+        except (TypeError, ValueError):
+            info["parents"][pid] = 0
+    for item in _json_items(data.get("windows")):
+        try:
+            pid = int(item.get("Id"))
+        except (TypeError, ValueError):
+            continue
+        title = str(item.get("MainWindowTitle") or "").strip()
+        if title:
+            info["window_titles"][pid] = title
+    if not info["process_ids"]:
+        info["process_ids"] = _mrs_process_ids()
+    return info
+
+
+def _netstat_listener_map(pids: set[int]) -> dict[int, int]:
     if not pids:
-        return set()
+        return {}
     netstat = shutil.which("netstat.exe") or r"C:\Windows\System32\netstat.exe"
     proc = _run_hidden([netstat, "-ano", "-p", "tcp"])
-    ports: set[int] = set()
+    mapping: dict[int, int] = {}
     for line in _decode_process_output(proc).splitlines():
         fields = line.split()
         if len(fields) < 5 or fields[0].upper() != "TCP":
@@ -434,44 +573,87 @@ def _netstat_listener_ports(pids: set[int]) -> set[int]:
         except ValueError:
             continue
         if pid in pids:
-            ports.add(port)
-    return ports
+            mapping[port] = pid
+    return mapping
 
 
-def _powershell_listener_ports(pids: set[int]) -> set[int]:
-    """Fallback discovery when netstat/tasklist are unavailable or unexpected."""
+def _powershell_listener_map(pids: set[int]) -> dict[int, int]:
     if not pids:
-        return set()
-    powershell = (
-        shutil.which("powershell.exe")
-        or shutil.which("pwsh.exe")
-        or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-    )
+        return {}
     pid_list = ",".join(str(pid) for pid in sorted(pids))
     script = (
+        "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
         f"$p=@({pid_list});"
         "Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |"
         "Where-Object { $_.OwningProcess -in $p -and $_.LocalAddress -eq '127.0.0.1' } |"
-        "Select-Object -ExpandProperty LocalPort"
+        "ForEach-Object { @{port=$_.LocalPort; pid=$_.OwningProcess} } |"
+        "ConvertTo-Json -Compress"
     )
-    proc = _run_hidden([powershell, "-NoProfile", "-NonInteractive", "-Command", script], timeout=15)
+    proc = _run_hidden(
+        [_powershell_executable(), "-NoProfile", "-NonInteractive", "-Command", script],
+        timeout=15,
+    )
+    raw = _decode_process_output(proc).strip()
+    mapping: dict[int, int] = {}
+    if not raw:
+        return mapping
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return mapping
+    for item in _json_items(data):
+        try:
+            mapping[int(item["port"])] = int(item["pid"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return mapping
+
+
+def _opencode_config_dir() -> Path:
+    override = os.environ.get("MRS_OPENCODE_CONFIG_DIR", "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / ".config" / "opencode"
+
+
+def _read_mcp_bind_entries() -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    bind_dir = _opencode_config_dir() / "mcp-bind"
+    try:
+        paths = sorted(bind_dir.glob("*.json"))
+    except Exception:
+        return entries
+    for path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        try:
+            port = int(data.get("port"))
+        except (TypeError, ValueError):
+            continue
+        pid: Optional[int] = None
+        try:
+            pid = int(data.get("pid"))
+        except (TypeError, ValueError):
+            pass
+        entries.append(
+            {
+                "dir": str(data.get("dir") or "").strip(),
+                "dirKey": str(data.get("dirKey") or "").strip(),
+                "port": port,
+                "pid": pid,
+                "updatedAt": data.get("updatedAt"),
+            }
+        )
+    return entries
+
+
+def _read_mrs_state_ports() -> set[int]:
     ports: set[int] = set()
-    for line in _decode_process_output(proc).splitlines():
-        line = line.strip()
-        if line.isdigit():
-            ports.add(int(line))
-    return ports
-
-
-def _candidate_ports() -> list[int]:
-    """Collect candidate MRS MCP ports from state files and MRS listeners.
-
-    State files can be missing or stale after an MRS window reload, so the
-    listening ports of the live MRS processes are always included.
-    """
-    ports: set[int] = set()
-    config_dir = Path.home() / ".config" / "opencode"
-    state_file = config_dir / "mrs-serve-state.json"
+    state_file = _opencode_config_dir() / "mrs-serve-state.json"
     try:
         if state_file.exists():
             state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -479,26 +661,7 @@ def _candidate_ports() -> list[int]:
                 ports.add(int(state["mcpPort"]))
     except Exception:
         pass
-    try:
-        for path in sorted((config_dir / "mcp-bind").glob("*.json")):
-            try:
-                bind = json.loads(path.read_text(encoding="utf-8"))
-                if bind.get("port"):
-                    ports.add(int(bind["port"]))
-            except Exception:
-                continue
-    except Exception:
-        pass
-
-    pids = _mrs_process_ids()
-    discovered = _netstat_listener_ports(pids)
-    if not discovered:
-        try:
-            discovered = _powershell_listener_ports(pids)
-        except Exception:
-            discovered = set()
-    ports.update(discovered)
-    return sorted(ports)
+    return ports
 
 
 def _health_session() -> requests.Session:
@@ -526,28 +689,716 @@ def _is_mrs_mcp_port(port: int, timeout: float = 1.5) -> bool:
     )
 
 
-def discover_port(forced_port: Optional[int]) -> int:
-    if forced_port:
-        if _is_mrs_mcp_port(forced_port):
-            return forced_port
-        raise BridgeError(
-            f"configured MRS MCP port {forced_port} is not a mrs-ide-tools endpoint"
+def _normalize_path_value(value: Any) -> str:
+    s = str(value or "").strip().strip('"').strip("'")
+    if not s:
+        return ""
+    try:
+        return os.path.normcase(os.path.normpath(os.path.abspath(os.path.expanduser(s))))
+    except Exception:
+        return s.casefold()
+
+
+def _candidate_endpoint_metadata(
+    forced_ports: Optional[list[int]],
+    proc_info: dict[str, Any],
+    bind_entries: list[dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    meta: dict[int, dict[str, Any]] = {}
+    pids = proc_info.get("process_ids") or set()
+    listeners = _netstat_listener_map(pids)
+    if pids and not listeners:
+        try:
+            listeners = _powershell_listener_map(pids)
+        except Exception:
+            listeners = {}
+
+    best_bind: dict[int, dict[str, Any]] = {}
+    for entry in sorted(
+        bind_entries, key=lambda item: str(item.get("updatedAt") or ""), reverse=True
+    ):
+        best_bind.setdefault(int(entry["port"]), entry)
+
+    def add(port: int, pid: Optional[int] = None) -> dict[str, Any]:
+        port = int(port)
+        entry = meta.setdefault(
+            port, {"pid": None, "bindDir": None, "bindPid": None}
         )
-    candidates = _candidate_ports()
-    valid = [port for port in candidates if _is_mrs_mcp_port(port)]
-    if not valid:
-        raise BridgeError(
-            "no running MounRiver Studio 3 mrs-ide-tools endpoint was found "
-            f"(candidates: {candidates}); is MRS running with a project open?"
+        if pid is not None and entry["pid"] is None:
+            entry["pid"] = int(pid)
+        return entry
+
+    def attach_bind(entry: dict[str, Any], port: int) -> None:
+        bind = best_bind.get(port)
+        if not bind:
+            return
+        if bind.get("dir"):
+            entry["bindDir"] = bind["dir"]
+        bind_pid = bind.get("pid")
+        if bind_pid is not None:
+            entry["bindPid"] = int(bind_pid)
+            if entry["pid"] is None and int(bind_pid) in pids:
+                entry["pid"] = int(bind_pid)
+
+    if forced_ports:
+        for port in forced_ports:
+            entry = add(port, listeners.get(port))
+            attach_bind(entry, int(port))
+        return meta
+
+    for port, pid in listeners.items():
+        add(port, pid)
+    for port in _read_mrs_state_ports():
+        add(port, listeners.get(port))
+    for port in best_bind:
+        add(port, listeners.get(port))
+    for port, entry in meta.items():
+        attach_bind(entry, port)
+    return meta
+
+
+def _validate_mrs_ports(ports: list[int]) -> list[int]:
+    ordered = sorted({int(port) for port in ports})
+    if not ordered:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(ordered))) as executor:
+        checks = list(
+            executor.map(
+                lambda port: (port, _is_mrs_mcp_port(port, timeout=1.5)),
+                ordered,
+            )
         )
-    if len(valid) > 1:
-        raise BridgeError(
-            f"multiple MRS IDE MCP endpoints are running ({valid}); set "
-            "MRS_IDE_MCP_PORT to choose the target window"
+    return [port for port, ok in checks if ok]
+
+
+def _parse_root_type_text(text: str) -> dict[str, Any]:
+    kind = "unknown"
+    names: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if "解决方案" in line:
+            kind = "solution"
+            match = re.search(r"包含以下工程\s*(.+)$", line)
+            if match:
+                names = [
+                    item.strip()
+                    for item in re.split(r"[,，、;；]", match.group(1))
+                    if item.strip()
+                ]
+            break
+        if "单工程" in line:
+            kind = "project"
+            match = re.search(r"单工程\s*(.+)$", line)
+            if match:
+                names = [match.group(1).strip()]
+            break
+        if "源码目录" in line:
+            kind = "folder"
+            break
+    return {"rootKind": kind, "projectNames": names}
+
+
+def _probe_mrs_endpoint(port: int, timeout: float = 8.0) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "port": port,
+        "endpoint": f"http://{LOCAL_HOST}:{port}/sse",
+        "rootTypeRaw": "",
+        "rootKind": "unknown",
+        "projectNames": [],
+        "activeProjectPath": None,
+        "error": None,
+    }
+    client: Optional[MrsSseClient] = None
+    try:
+        client = MrsSseClient(port, request_timeout=timeout)
+        client.connect()
+        client.initialize()
+        try:
+            root_result = client.call_tool("ide-get-root-type", {})
+            root_text = _result_text(root_result).strip()
+            result["rootTypeRaw"] = root_text
+            result.update(_parse_root_type_text(root_text))
+        except Exception as exc:
+            result["error"] = f"ide-get-root-type failed: {exc}"
+        try:
+            project_result = client.call_tool("ide-get-projectToOperate", {})
+            try:
+                result["activeProjectPath"] = str(_parse_project_path(project_result))
+            except Exception:
+                raw = _result_text(project_result).strip()
+                if raw:
+                    result["projectQueryRaw"] = raw
+                if result["error"] is None:
+                    result["error"] = (
+                        "unable to determine active project path: "
+                        f"{raw[:200]!r}"
+                    )
+        except Exception as exc:
+            if result["error"] is None:
+                result["error"] = f"ide-get-projectToOperate failed: {exc}"
+    except Exception as exc:
+        result["error"] = f"connection failed: {exc}"
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+    return result
+
+
+def _window_for_pid(
+    pid: Optional[int], proc_info: dict[str, Any]
+) -> tuple[Optional[int], Optional[str]]:
+    if not pid:
+        return None, None
+    titles = proc_info.get("window_titles") or {}
+    parents = proc_info.get("parents") or {}
+    seen: set[int] = set()
+    current = int(pid)
+    while current and current not in seen:
+        seen.add(current)
+        title = titles.get(current)
+        if title:
+            return current, title
+        current = int(parents.get(current) or 0)
+    return None, None
+
+
+def _uri_to_path(uri: str) -> Optional[Path]:
+    try:
+        parsed = urlparse(uri)
+        if parsed.scheme and parsed.scheme.lower() != "file":
+            return None
+        raw = unquote(parsed.path or "")
+        if raw.startswith("/") and len(raw) > 2 and raw[2] == ":":
+            raw = raw[1:]
+        if os.name == "nt":
+            raw = raw.replace("/", "\\")
+        return Path(raw) if raw else None
+    except Exception:
+        return None
+
+
+def _mrs_workspace_storage_dir() -> Optional[Path]:
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        return None
+    storage = Path(appdata) / "MounRiver Studio 3" / "User" / "workspaceStorage"
+    return storage if storage.is_dir() else None
+
+
+def _read_workspace_file(path: Path) -> Optional[dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    root_dir = path.parent.parent if path.parent.name.lower() == ".mrs" else path.parent
+    folders: list[str] = []
+    for folder in data.get("folders") or []:
+        if not isinstance(folder, dict):
+            continue
+        value = folder.get("path")
+        if not isinstance(value, str) or not value.strip():
+            continue
+        p = Path(value)
+        if not p.is_absolute():
+            p = (root_dir / p).resolve()
+        folders.append(str(p))
+    settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
+    return {
+        "file": str(path),
+        "rootDir": str(root_dir),
+        "folders": folders,
+        "workspaceType": settings.get("mrs.workspace.type"),
+    }
+
+
+def _read_mrs_workspaces() -> list[dict[str, Any]]:
+    storage = _mrs_workspace_storage_dir()
+    if not storage:
+        return []
+    workspaces: list[dict[str, Any]] = []
+    try:
+        entries = sorted(storage.iterdir())
+    except Exception:
+        return workspaces
+    for entry in entries:
+        workspace_json = entry / "workspace.json"
+        if not workspace_json.is_file():
+            continue
+        try:
+            data = json.loads(workspace_json.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        uri = data.get("workspace")
+        if not isinstance(uri, str):
+            continue
+        path = _uri_to_path(uri)
+        if path is None or not path.is_file():
+            continue
+        workspace = _read_workspace_file(path)
+        if workspace:
+            workspace["storageId"] = entry.name
+            workspaces.append(workspace)
+    return workspaces
+
+
+def _workspaces_for_instance(
+    instance: dict[str, Any], workspaces: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    kind = instance.get("rootKind")
+    active = (
+        _normalize_path_value(instance.get("activeProjectPath"))
+        if instance.get("activeProjectPath")
+        else ""
+    )
+    bind = (
+        _normalize_path_value(instance.get("bindDir"))
+        if instance.get("bindDir")
+        else ""
+    )
+    matched: list[dict[str, Any]] = []
+    for workspace in workspaces:
+        roots = [
+            _normalize_path_value(value)
+            for value in ([workspace.get("rootDir")] + list(workspace.get("folders") or []))
+            if value
+        ]
+        roots = [value for value in roots if value]
+        if not roots:
+            continue
+        hit = False
+        if kind == "solution":
+            for candidate in (bind, active):
+                if candidate and any(
+                    candidate == root or candidate.startswith(root + os.sep)
+                    for root in roots
+                ):
+                    hit = True
+                    break
+        else:
+            for candidate in (active, bind):
+                if candidate and any(candidate == root for root in roots):
+                    hit = True
+                    break
+        if hit:
+            matched.append(workspace)
+    return matched
+
+
+def _find_wvproj_files(
+    roots: list[str], max_depth: int
+) -> tuple[list[Path], bool]:
+    found: dict[str, Path] = {}
+    limit_hit = False
+    for root in roots:
+        root_path = Path(root)
+        if not root_path.is_dir():
+            continue
+        base_parts = len(root_path.parts)
+        try:
+            walker = os.walk(root_path, topdown=True, followlinks=False)
+            for dirpath, dirnames, filenames in walker:
+                current = Path(dirpath)
+                depth = len(current.parts) - base_parts
+                if depth >= max_depth:
+                    dirnames[:] = []
+                else:
+                    dirnames[:] = [
+                        name
+                        for name in dirnames
+                        if name.lower() not in MRS_SCAN_SKIP_DIRS
+                        and not (current / name).is_symlink()
+                    ]
+                for filename in filenames:
+                    if not filename.lower().endswith(".wvproj"):
+                        continue
+                    path = current / filename
+                    try:
+                        key = _normalize_path_value(path)
+                    except Exception:
+                        key = str(path).casefold()
+                    if key not in found:
+                        found[key] = path
+                        if len(found) >= MRS_SCAN_LIMIT:
+                            limit_hit = True
+                            break
+                if limit_hit:
+                    break
+        except Exception:
+            continue
+        if limit_hit:
+            break
+    return sorted(found.values(), key=lambda p: str(p).casefold()), limit_hit
+
+
+def _project_name_for_dir(
+    project_dir: Path, wvproj_path: Optional[Path] = None
+) -> str:
+    project_file = project_dir / ".project"
+    try:
+        if project_file.is_file():
+            text = project_file.read_text(encoding="utf-8", errors="replace")
+            match = re.search(r"<name>(.*?)</name>", text, re.S)
+            if match:
+                name = html.unescape(match.group(1)).strip()
+                if name:
+                    return name
+    except Exception:
+        pass
+    if wvproj_path is not None:
+        return wvproj_path.stem
+    return project_dir.name
+
+
+def discover_mrs_instances(
+    forced_ports: Optional[list[int]] = None,
+    roots: Optional[list[str]] = None,
+    max_depth: int = 3,
+) -> dict[str, Any]:
+    """Discover MRS windows/endpoints and map .wvproj projects to them."""
+    warnings: list[str] = []
+    try:
+        depth = int(max_depth)
+    except (TypeError, ValueError):
+        depth = 3
+    depth = max(0, min(depth, 6))
+
+    proc_info = _mrs_process_info()
+    bind_entries = _read_mcp_bind_entries()
+    workspaces = _read_mrs_workspaces()
+    candidates = _candidate_endpoint_metadata(forced_ports, proc_info, bind_entries)
+    valid_ports = _validate_mrs_ports(list(candidates.keys()))
+    if not valid_ports:
+        warnings.append(
+            "No live MRS mrs-ide-tools SSE endpoint was found; start MRS with a project open."
         )
-    port = valid[0]
-    log(f"discovered MRS IDE MCP endpoint on {LOCAL_HOST}:{port}")
-    return port
+
+    probes: dict[int, dict[str, Any]] = {}
+    if valid_ports:
+        with ThreadPoolExecutor(max_workers=min(8, len(valid_ports))) as executor:
+            for probe in executor.map(_probe_mrs_endpoint, valid_ports):
+                probes[int(probe["port"])] = probe
+
+    instances: list[dict[str, Any]] = []
+    instance_workspaces: dict[int, list[dict[str, Any]]] = {}
+    pids = proc_info.get("process_ids") or set()
+    for port in valid_ports:
+        probe = probes.get(port) or {
+            "port": port,
+            "endpoint": f"http://{LOCAL_HOST}:{port}/sse",
+            "rootTypeRaw": "",
+            "rootKind": "unknown",
+            "projectNames": [],
+            "activeProjectPath": None,
+            "error": "no probe result",
+        }
+        candidate = candidates.get(port) or {}
+        pid = candidate.get("pid")
+        if pid is None and candidate.get("bindPid") in pids:
+            pid = candidate.get("bindPid")
+        window_pid, window_title = _window_for_pid(pid, proc_info)
+        instance = {
+            "instanceId": f"mrs-{port}",
+            "port": port,
+            "endpoint": probe.get("endpoint") or f"http://{LOCAL_HOST}:{port}/sse",
+            "pid": pid,
+            "windowPid": window_pid,
+            "windowTitle": window_title,
+            "bindDir": candidate.get("bindDir"),
+            "rootKind": probe.get("rootKind", "unknown"),
+            "rootTypeRaw": probe.get("rootTypeRaw", ""),
+            "projectNames": list(probe.get("projectNames") or []),
+            "activeProjectPath": probe.get("activeProjectPath"),
+            "activeWvproj": None,
+            "workspaceFiles": [],
+            "mappedProjects": [],
+            "error": probe.get("error"),
+        }
+        if instance["error"]:
+            warnings.append(
+                f"{instance['instanceId']} ({instance['endpoint']}): {instance['error']}"
+            )
+        instances.append(instance)
+        matched = _workspaces_for_instance(instance, workspaces)
+        instance_workspaces[port] = matched
+        instance["workspaceFiles"] = sorted({ws["file"] for ws in matched})
+
+    scan_roots: list[str] = []
+
+    def add_root(value: Any) -> None:
+        raw = str(value or "").strip().strip('"').strip("'")
+        if not raw:
+            return
+        try:
+            path = Path(os.path.expanduser(raw))
+        except Exception:
+            return
+        if path.is_dir():
+            scan_roots.append(str(path))
+
+    for instance in instances:
+        add_root(instance.get("activeProjectPath"))
+        add_root(instance.get("bindDir"))
+        for workspace in instance_workspaces.get(instance["port"], []):
+            add_root(workspace.get("rootDir"))
+            for folder in workspace.get("folders") or []:
+                add_root(folder)
+    for workspace in workspaces:
+        add_root(workspace.get("rootDir"))
+        for folder in workspace.get("folders") or []:
+            add_root(folder)
+    default_projects = Path.home() / "mounriver-studio-projects"
+    if default_projects.is_dir():
+        add_root(str(default_projects))
+    for root in roots or []:
+        raw = str(root or "").strip().strip('"').strip("'")
+        if not raw:
+            continue
+        path = Path(os.path.expanduser(raw))
+        if path.is_dir():
+            add_root(str(path))
+        else:
+            warnings.append(
+                f"Scan root does not exist or is not a directory: {raw}"
+            )
+
+    seen_roots: set[str] = set()
+    search_roots: list[str] = []
+    for root in scan_roots:
+        key = _normalize_path_value(root)
+        if key in seen_roots:
+            continue
+        seen_roots.add(key)
+        search_roots.append(root)
+
+    wvproj_paths, limit_hit = _find_wvproj_files(search_roots, depth)
+    if limit_hit:
+        warnings.append(
+            f".wvproj scan reached the limit of {MRS_SCAN_LIMIT} files; "
+            "refine roots or maxDepth."
+        )
+
+    projects: dict[str, dict[str, Any]] = {}
+
+    def project_for(
+        directory: Any, wvproj_path: Optional[Path] = None
+    ) -> dict[str, Any]:
+        path = Path(directory)
+        key = _normalize_path_value(path)
+        record = projects.get(key)
+        if record is None:
+            record = {
+                "projectName": _project_name_for_dir(path, wvproj_path),
+                "projectDir": str(path),
+                "wvproj": None,
+                "wvprojFiles": [],
+            }
+            projects[key] = record
+        if wvproj_path is not None:
+            value = str(wvproj_path)
+            if value not in record["wvprojFiles"]:
+                record["wvprojFiles"].append(value)
+            if record["wvproj"] is None:
+                record["wvproj"] = value
+        return record
+
+    for wvproj in wvproj_paths:
+        project_for(wvproj.parent, wvproj)
+    for instance in instances:
+        if instance.get("activeProjectPath"):
+            project_for(instance["activeProjectPath"])
+
+    mappings: list[dict[str, Any]] = []
+    mapped_keys: set[tuple[Any, ...]] = set()
+    project_ports: dict[str, int] = {}
+    instance_mapped_names: dict[int, list[str]] = {}
+
+    def add_mapping(
+        instance: dict[str, Any],
+        record: Optional[dict[str, Any]] = None,
+        *,
+        project_name: Optional[str] = None,
+        active: bool = False,
+        source: str = "",
+    ) -> None:
+        port = int(instance["port"])
+        name = (
+            project_name
+            or (record.get("projectName") if record else None)
+            or (Path(record["projectDir"]).name if record and record.get("projectDir") else None)
+        )
+        project_dir = record.get("projectDir") if record else None
+        wvproj = record.get("wvproj") if record else None
+        if not name and not project_dir:
+            return
+        if project_dir:
+            norm_dir = _normalize_path_value(project_dir)
+            existing_port = project_ports.get(norm_dir)
+            if existing_port is not None and existing_port != port:
+                if active:
+                    warnings.append(
+                        f"Project '{name}' ({project_dir}) is active in multiple MRS "
+                        f"instances (mrs-{existing_port} and mrs-{port})."
+                    )
+                else:
+                    warnings.append(
+                        f"Project '{name}' ({project_dir}) matches multiple MRS instances; "
+                        f"kept on mrs-{existing_port}, skipped mrs-{port}."
+                    )
+                    return
+            key: tuple[Any, ...] = (port, norm_dir)
+        else:
+            key = (port, "name:" + str(name).casefold())
+        if key in mapped_keys:
+            return
+        mapped_keys.add(key)
+        if project_dir:
+            project_ports.setdefault(_normalize_path_value(project_dir), port)
+        mappings.append(
+            {
+                "projectName": name,
+                "projectDir": project_dir,
+                "wvproj": wvproj,
+                "wvprojFiles": list(record.get("wvprojFiles") or []) if record else [],
+                "active": active,
+                "instanceId": instance["instanceId"],
+                "port": port,
+                "endpoint": instance["endpoint"],
+                "windowTitle": instance.get("windowTitle"),
+                "rootKind": instance.get("rootKind"),
+                "source": source,
+                "target": instance["instanceId"],
+            }
+        )
+        instance_mapped_names.setdefault(port, []).append(
+            name or (Path(project_dir).name if project_dir else "")
+        )
+
+    # 1) Active project per MRS instance is authoritative.
+    for instance in instances:
+        active_path = instance.get("activeProjectPath")
+        if active_path:
+            record = project_for(active_path)
+            instance["activeWvproj"] = record.get("wvproj")
+            add_mapping(instance, record, active=True, source="active-project")
+            continue
+        bind_dir = instance.get("bindDir")
+        candidates_under_bind: list[dict[str, Any]] = []
+        if bind_dir:
+            bind_norm = _normalize_path_value(bind_dir)
+            for record in projects.values():
+                rec_norm = _normalize_path_value(record["projectDir"])
+                if rec_norm == bind_norm or rec_norm.startswith(bind_norm + os.sep):
+                    candidates_under_bind.append(record)
+        if candidates_under_bind:
+            for record in candidates_under_bind:
+                add_mapping(instance, record, active=True, source="bind-dir")
+            instance["activeWvproj"] = candidates_under_bind[0].get("wvproj")
+        elif bind_dir:
+            record = project_for(bind_dir)
+            instance["activeWvproj"] = record.get("wvproj")
+            add_mapping(instance, record, active=True, source="bind-dir")
+        elif instance.get("projectNames"):
+            for name in instance["projectNames"]:
+                add_mapping(
+                    instance, None, project_name=name, active=True, source="root-type"
+                )
+
+    # 2) Solution windows: map sibling projects identified via bind/workspace data.
+    for instance in instances:
+        if instance.get("rootKind") != "solution":
+            continue
+        hint_norms: list[str] = []
+        if instance.get("bindDir"):
+            hint_norms.append(_normalize_path_value(instance["bindDir"]))
+        for workspace in instance_workspaces.get(instance["port"], []):
+            for value in [workspace.get("rootDir")] + list(workspace.get("folders") or []):
+                if value:
+                    hint_norms.append(_normalize_path_value(value))
+        hint_norms = [value for value in hint_norms if value]
+        for record in projects.values():
+            rec_norm = _normalize_path_value(record["projectDir"])
+            if any(
+                rec_norm == hint or rec_norm.startswith(hint + os.sep)
+                for hint in hint_norms
+            ):
+                add_mapping(instance, record, source="solution-workspace")
+        for name in instance.get("projectNames") or []:
+            matches = [
+                record
+                for record in projects.values()
+                if str(record.get("projectName") or "").casefold()
+                == str(name).casefold()
+            ]
+            if hint_norms and matches:
+                preferred = [
+                    record
+                    for record in matches
+                    if any(
+                        _normalize_path_value(record["projectDir"]) == hint
+                        or _normalize_path_value(record["projectDir"]).startswith(hint + os.sep)
+                        for hint in hint_norms
+                    )
+                ]
+                if preferred:
+                    matches = preferred
+            if len(matches) > 1:
+                matches = sorted(matches, key=lambda rec: rec["projectDir"])[:1]
+                warnings.append(
+                    f"Multiple projects named '{name}' were found; mapping one to "
+                    f"{instance['instanceId']}. Use project paths for precision."
+                )
+            if matches:
+                for record in matches:
+                    add_mapping(instance, record, source="solution-name")
+            else:
+                add_mapping(
+                    instance, None, project_name=name, source="solution-name"
+                )
+
+    mapped_dirs = set(project_ports.keys())
+    unmapped_projects: list[dict[str, Any]] = []
+    for key, record in sorted(
+        projects.items(),
+        key=lambda item: (
+            str(item[1].get("projectName") or "").casefold(),
+            str(item[1].get("projectDir") or "").casefold(),
+        ),
+    ):
+        if key in mapped_dirs:
+            continue
+        unmapped_projects.append(
+            {
+                "projectName": record.get("projectName"),
+                "projectDir": record.get("projectDir"),
+                "wvproj": record.get("wvproj"),
+                "wvprojFiles": list(record.get("wvprojFiles") or []),
+            }
+        )
+
+    for instance in instances:
+        instance["mappedProjects"] = sorted(
+            set(instance_mapped_names.get(instance["port"], []))
+        )
+
+    return {
+        "generatedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "serverVersion": SERVER_VERSION,
+        "instances": instances,
+        "mappings": mappings,
+        "unmappedProjects": unmapped_projects,
+        "searchRoots": search_roots,
+        "maxDepth": depth,
+        "warnings": warnings,
+    }
 
 
 class MrsSseClient:
@@ -870,98 +1721,568 @@ def _parse_project_path(result: dict) -> Path:
 
 def _merge_tool_list(result: dict) -> dict:
     tools: list[Any] = []
-    for tool in result.get("tools") or []:
+    for raw_tool in result.get("tools") or []:
+        if not isinstance(raw_tool, dict):
+            tools.append(raw_tool)
+            continue
+        tool = dict(raw_tool)
+        schema = tool.get("inputSchema")
+        if not isinstance(schema, dict):
+            schema = {"type": "object", "properties": {}}
+        else:
+            schema = dict(schema)
+        if not isinstance(schema.get("properties"), dict):
+            schema["properties"] = {}
+        else:
+            schema["properties"] = dict(schema["properties"])
+        schema["properties"].setdefault(TARGET_PROP, TARGET_SCHEMA_PROP)
+        schema.setdefault("type", "object")
+        tool["inputSchema"] = schema
         tools.append(tool)
-    if not any(
-        isinstance(tool, dict) and tool.get("name") == SILENT_BUILD_TOOL
-        for tool in tools
-    ):
+    existing_names = {
+        tool.get("name") for tool in tools if isinstance(tool, dict)
+    }
+    if MRS_DISCOVER_TOOL not in existing_names:
+        tools.append(MRS_DISCOVER_TOOL_DEF)
+    if SILENT_BUILD_TOOL not in existing_names:
         tools.append(SILENT_BUILD_TOOL_DEF)
     merged = dict(result)
     merged["tools"] = tools
     return merged
 
 
-class MRSBridge:
-    """Reconnects the current MRS session and forwards selected MCP methods."""
+class TargetError(BridgeError):
+    """A tool call could not be uniquely routed to one MRS instance."""
 
-    def __init__(self, forced_port: Optional[int] = None):
-        self.forced_port = forced_port
-        self._client: Optional[MrsSseClient] = None
-        self._lock = threading.Lock()
+
+class MRSBridge:
+    """Discovers MRS windows and routes MCP calls to the selected instance."""
+
+    DISCOVERY_TTL = 20.0
+
+    def __init__(self, forced_ports: Optional[list[int]] = None):
+        self.forced_ports = (
+            [int(port) for port in forced_ports] if forced_ports else None
+        )
+        self._clients: dict[int, MrsSseClient] = {}
+        self._clients_lock = threading.Lock()
+        self._connect_locks: dict[int, threading.Lock] = {}
+        self._operation_locks: dict[int, threading.Lock] = {}
+        self._discovery_lock = threading.Lock()
+        self._discovery: dict[str, Any] = {
+            "instances": [],
+            "mappings": [],
+            "unmappedProjects": [],
+        }
+        self._discovery_at = 0.0
+        self._extra_roots: list[str] = []
+        self._scan_max_depth = 3
+        self._task_ports: dict[str, tuple[int, float]] = {}
+        self._task_ports_lock = threading.Lock()
         self._tasks: dict[str, dict[str, Any]] = {}
         self._tasks_lock = threading.Lock()
         self._build_lock = threading.Lock()
 
-    def _close_client(self) -> None:
-        client, self._client = self._client, None
+    # ---------- clients ----------
+    def _get_connect_lock(self, port: int) -> threading.Lock:
+        with self._clients_lock:
+            return self._connect_locks.setdefault(port, threading.Lock())
+
+    def _get_operation_lock(self, port: int) -> threading.Lock:
+        with self._clients_lock:
+            return self._operation_locks.setdefault(port, threading.Lock())
+
+    def _close_client(self, port: int) -> None:
+        with self._clients_lock:
+            client = self._clients.pop(port, None)
         if client is not None:
-            client.close()
-
-    def _connect(self) -> MrsSseClient:
-        port = discover_port(self.forced_port)
-        client = MrsSseClient(port)
-        try:
-            client.connect()
-            client.initialize()
-        except Exception:
-            client.close()
-            raise
-        self._client = client
-        info = client.server_info or {}
-        log(
-            "connected to MRS IDE tools at "
-            f"http://{LOCAL_HOST}:{port} "
-            f"(server={info.get('name', '?')}, version={info.get('version', '?')})"
-        )
-        return client
-
-    def _ensure_client(self) -> MrsSseClient:
-        if self._client is not None and self._client.is_alive:
-            return self._client
-        self._close_client()
-        return self._connect()
-
-    def list_tools(self) -> dict:
-        with self._lock:
-            last_error: Optional[BaseException] = None
-            for attempt in range(2):
-                try:
-                    client = self._ensure_client()
-                    result = client.list_tools()
-                    merged = _merge_tool_list(result)
-                    count = len(result.get("tools") or [])
-                    exposed = len(merged.get("tools") or [])
-                    log(
-                        "tools/list forwarded from MRS "
-                        f"({count} MRS tools; exposing {exposed} tools)"
-                    )
-                    return merged
-                except (BridgeError, requests.RequestException) as exc:
-                    last_error = exc
-                    self._close_client()
-                    if attempt == 0:
-                        time.sleep(0.5)
-            raise BridgeError(f"unable to list MRS IDE tools: {last_error}")
-
-    def _remote_call(self, name: str, arguments: dict) -> dict:
-        with self._lock:
             try:
-                client = self._ensure_client()
-            except (BridgeError, requests.RequestException) as exc:
-                self._close_client()
+                client.close()
+            except Exception:
+                pass
+
+    def close_all(self) -> None:
+        with self._clients_lock:
+            clients = list(self._clients.values())
+            self._clients.clear()
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def _get_client(self, port: int) -> MrsSseClient:
+        with self._clients_lock:
+            client = self._clients.get(port)
+            if client is not None and client.is_alive:
+                return client
+        connect_lock = self._get_connect_lock(port)
+        with connect_lock:
+            with self._clients_lock:
+                client = self._clients.get(port)
+                if client is not None and client.is_alive:
+                    return client
+            client = MrsSseClient(port)
+            try:
+                client.connect()
+                client.initialize()
+            except Exception:
+                client.close()
+                raise
+            with self._clients_lock:
+                old = self._clients.get(port)
+                self._clients[port] = client
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            info = client.server_info or {}
+            log(
+                "connected to MRS IDE tools at "
+                f"http://{LOCAL_HOST}:{port} "
+                f"(server={info.get('name', '?')}, version={info.get('version', '?')})"
+            )
+            return client
+
+    def _call_port(self, port: int, name: str, arguments: dict) -> dict:
+        op_lock = self._get_operation_lock(port)
+        with op_lock:
+            try:
+                client = self._get_client(port)
+            except (BridgeError, requests.RequestException, OSError) as exc:
+                self._close_client(port)
                 return _tool_error(
-                    "Unable to connect to MounRiver Studio 3 IDE tools: "
-                    f"{exc}"
+                    f"Unable to connect to MRS instance mrs-{port} "
+                    f"(SSE port {port}): {exc}"
                 )
             try:
-                return client.call_tool(name, arguments)
+                result = client.call_tool(name, arguments)
             except (BridgeError, requests.RequestException) as exc:
-                self._close_client()
-                return _tool_error(f"MRS IDE tool '{name}' failed: {exc}")
+                self._close_client(port)
+                return _tool_error(
+                    f"MRS IDE tool '{name}' failed on instance mrs-{port}: {exc}"
+                )
+        self._record_task_ids(port, result)
+        return result
 
-    # ---------- silent build ----------
-    def _project_from_arguments(self, arguments: dict) -> Path:
+    def _list_tools_from_instance(self, port: int) -> dict:
+        op_lock = self._get_operation_lock(port)
+        with op_lock:
+            try:
+                client = self._get_client(port)
+                return client.list_tools()
+            except Exception:
+                self._close_client(port)
+                raise
+
+    # ---------- task tracking ----------
+    def _record_task_ids(self, port: int, result: dict) -> None:
+        text = _result_text(result)
+        if not text:
+            return
+        ids = set(MRS_TASK_ID_RE.findall(text))
+        if not ids:
+            return
+        now = time.time()
+        with self._task_ports_lock:
+            for task_id in ids:
+                self._task_ports[task_id] = (int(port), now)
+            if len(self._task_ports) > 2000:
+                for task_id, (_, timestamp) in list(self._task_ports.items()):
+                    if now - timestamp > 12 * 3600:
+                        self._task_ports.pop(task_id, None)
+                if len(self._task_ports) > 2000:
+                    excess = len(self._task_ports) - 2000
+                    for task_id in list(self._task_ports)[:excess]:
+                        self._task_ports.pop(task_id, None)
+
+    def _mapped_task_port(self, task_id: Optional[str]) -> Optional[int]:
+        if not task_id:
+            return None
+        with self._task_ports_lock:
+            entry = self._task_ports.get(task_id)
+        if not entry:
+            return None
+        return int(entry[0])
+
+    # ---------- discovery ----------
+    def _run_discovery(
+        self,
+        *,
+        force: bool,
+        roots: Optional[list[str]] = None,
+        max_depth: int = 3,
+    ) -> dict[str, Any]:
+        with self._discovery_lock:
+            if (
+                not force
+                and self._discovery_at
+                and time.time() - self._discovery_at < self.DISCOVERY_TTL
+            ):
+                return self._discovery
+            scan_roots = self._extra_roots if roots is None else roots
+            depth = self._scan_max_depth if roots is None else max_depth
+            result = discover_mrs_instances(
+                forced_ports=self.forced_ports,
+                roots=scan_roots,
+                max_depth=depth,
+            )
+            self._discovery = result
+            self._discovery_at = time.time()
+            if roots is not None:
+                self._extra_roots = list(roots)
+                self._scan_max_depth = max_depth
+            log(
+                "discovery: "
+                f"{len(result.get('instances') or [])} MRS instance(s), "
+                f"{len(result.get('mappings') or [])} mapping(s), "
+                f"{len(result.get('unmappedProjects') or [])} unmapped project(s)"
+            )
+            return result
+
+    def _ensure_discovery(self) -> dict[str, Any]:
+        return self._run_discovery(force=False)
+
+    def _refresh_discovery(self) -> dict[str, Any]:
+        return self._run_discovery(force=True)
+
+    def _discover_tool(self, arguments: dict) -> dict:
+        roots_raw = arguments.get("roots") if isinstance(arguments, dict) else None
+        roots: Optional[list[str]] = None
+        if roots_raw is not None:
+            if isinstance(roots_raw, str):
+                roots = [roots_raw]
+            elif isinstance(roots_raw, list):
+                roots = [
+                    str(item)
+                    for item in roots_raw
+                    if isinstance(item, (str, Path))
+                ]
+            else:
+                return _tool_error(
+                    "mrs-discover: 'roots' must be an array of directory paths."
+                )
+        max_depth = 3
+        if arguments.get("maxDepth") is not None:
+            try:
+                max_depth = int(arguments["maxDepth"])
+            except (TypeError, ValueError):
+                return _tool_error(
+                    "mrs-discover: 'maxDepth' must be an integer between 0 and 6."
+                )
+        if not 0 <= max_depth <= 6:
+            return _tool_error(
+                "mrs-discover: 'maxDepth' must be between 0 and 6."
+            )
+        try:
+            result = self._run_discovery(
+                force=True,
+                roots=roots if roots is not None else [],
+                max_depth=max_depth,
+            )
+        except Exception as exc:
+            return _tool_error(f"mrs-discover failed: {exc}")
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(result, ensure_ascii=False, indent=2),
+                }
+            ],
+            "isError": False,
+        }
+
+    def _target_help(self, discovery: dict[str, Any]) -> str:
+        lines = [
+            "Available MRS instances (use one as mrsTarget):",
+        ]
+        for instance in discovery.get("instances") or []:
+            line = (
+                f"- {instance.get('instanceId')} "
+                f"port={instance.get('port')} SSE={instance.get('endpoint')}"
+            )
+            if instance.get("windowTitle"):
+                line += f" window='{instance.get('windowTitle')}'"
+            if instance.get("activeProjectPath"):
+                line += f" activeProject={instance.get('activeProjectPath')}"
+            if instance.get("activeWvproj"):
+                line += f" wvproj={instance.get('activeWvproj')}"
+            lines.append(line)
+        mappings = discovery.get("mappings") or []
+        for mapping in mappings:
+            if mapping.get("projectDir"):
+                lines.append(
+                    "  mapping: "
+                    f"{mapping.get('projectName')} -> "
+                    f"{mapping.get('wvproj') or mapping.get('projectDir')} -> "
+                    f"{mapping.get('instanceId')} ({mapping.get('endpoint')})"
+                )
+        lines.append(
+            "Call mrs-discover (optionally with roots) to refresh the mapping."
+        )
+        return "\n".join(lines)
+
+    def _target_looks_like_path(self, raw: str) -> bool:
+        if "/" in raw or "\\" in raw or raw.lower().endswith(".wvproj"):
+            return True
+        try:
+            return Path(raw).exists()
+        except Exception:
+            return False
+
+    def _find_target_port(
+        self, discovery: dict[str, Any], target: Any
+    ) -> Optional[int]:
+        raw = str(target or "").strip()
+        if not raw:
+            return None
+        low = raw.casefold()
+        instances = discovery.get("instances") or []
+        title_matches: set[int] = set()
+        for instance in instances:
+            port = instance.get("port")
+            if port is None:
+                continue
+            endpoints = {
+                str(instance.get("instanceId") or "").casefold(),
+                str(port),
+                str(instance.get("endpoint") or "").casefold(),
+                str(instance.get("endpoint") or "").rstrip("/").casefold(),
+            }
+            if low in endpoints:
+                return int(port)
+            title = instance.get("windowTitle")
+            if title and raw.casefold() == str(title).casefold():
+                title_matches.add(int(port))
+        if len(title_matches) == 1:
+            return next(iter(title_matches))
+        if len(title_matches) > 1:
+            raise TargetError(
+                f"mrsTarget '{target}' matches multiple MRS window titles: "
+                + ", ".join(f"mrs-{port}" for port in sorted(title_matches))
+                + ". Pass an instanceId/port or a project path instead.\n"
+                + self._target_help(discovery)
+            )
+        if self._target_looks_like_path(raw):
+            target_norm = _normalize_path_value(raw)
+            best_len = -1
+            best_ports: set[int] = set()
+
+            def consider(port: int, length: int) -> None:
+                nonlocal best_len, best_ports
+                if length > best_len:
+                    best_len = length
+                    best_ports = {port}
+                elif length == best_len:
+                    best_ports.add(port)
+
+            for mapping in discovery.get("mappings") or []:
+                port = mapping.get("port")
+                if port is None:
+                    continue
+                project_dir = mapping.get("projectDir")
+                if project_dir:
+                    dir_norm = _normalize_path_value(project_dir)
+                    if target_norm == dir_norm or target_norm.startswith(
+                        dir_norm + os.sep
+                    ):
+                        consider(int(port), len(dir_norm))
+                wvproj = mapping.get("wvproj")
+                if wvproj:
+                    wv_norm = _normalize_path_value(wvproj)
+                    if target_norm == wv_norm:
+                        consider(int(port), len(wv_norm))
+            for instance in instances:
+                port = instance.get("port")
+                if port is None:
+                    continue
+                for value in (
+                    instance.get("activeProjectPath"),
+                    instance.get("bindDir"),
+                ):
+                    if not value:
+                        continue
+                    norm = _normalize_path_value(value)
+                    if target_norm == norm or target_norm.startswith(norm + os.sep):
+                        consider(int(port), len(norm))
+            if len(best_ports) == 1:
+                return next(iter(best_ports))
+            if len(best_ports) > 1:
+                raise TargetError(
+                    f"mrsTarget '{target}' matches multiple MRS instances: "
+                    + ", ".join(f"mrs-{port}" for port in sorted(best_ports))
+                    + ". Pass an instanceId/port or a more specific project path.\n"
+                    + self._target_help(discovery)
+                )
+        name_matches: set[int] = set()
+        for mapping in discovery.get("mappings") or []:
+            port = mapping.get("port")
+            if port is None:
+                continue
+            name = mapping.get("projectName")
+            if name and raw.casefold() == str(name).casefold():
+                name_matches.add(int(port))
+        if len(name_matches) == 1:
+            return next(iter(name_matches))
+        if len(name_matches) > 1:
+            raise TargetError(
+                f"mrsTarget '{target}' is ambiguous; it matches multiple MRS "
+                "instances: "
+                + ", ".join(f"mrs-{port}" for port in sorted(name_matches))
+                + ". Pass an instanceId/port or a specific project directory/.wvproj path.\n"
+                + self._target_help(discovery)
+            )
+        return None
+
+    def _infer_port_from_arguments(
+        self, discovery: dict[str, Any], arguments: dict
+    ) -> Optional[int]:
+        if not isinstance(arguments, dict):
+            return None
+        project_name = arguments.get("projectName")
+        if isinstance(project_name, str) and project_name.strip():
+            wanted = project_name.strip().casefold()
+            ports = {
+                int(mapping["port"])
+                for mapping in discovery.get("mappings") or []
+                if mapping.get("port") is not None
+                and str(mapping.get("projectName") or "").casefold() == wanted
+            }
+            if len(ports) == 1:
+                return next(iter(ports))
+            if len(ports) > 1:
+                raise TargetError(
+                    f"Project name '{project_name}' is mapped to multiple MRS "
+                    "instances: "
+                    + ", ".join(f"mrs-{port}" for port in sorted(ports))
+                    + ". Pass mrsTarget with an instanceId or project path."
+                )
+        best_len = -1
+        best_ports: set[int] = set()
+
+        def consider(port: int, length: int) -> None:
+            nonlocal best_len, best_ports
+            if length > best_len:
+                best_len = length
+                best_ports = {port}
+            elif length == best_len:
+                best_ports.add(port)
+
+        for key, value in arguments.items():
+            if key == TARGET_PROP or not isinstance(value, str):
+                continue
+            raw = value.strip().strip('"').strip("'")
+            if not raw or not self._target_looks_like_path(raw):
+                continue
+            norm = _normalize_path_value(raw)
+            for mapping in discovery.get("mappings") or []:
+                port = mapping.get("port")
+                if port is None:
+                    continue
+                project_dir = mapping.get("projectDir")
+                if project_dir:
+                    dir_norm = _normalize_path_value(project_dir)
+                    if norm == dir_norm or norm.startswith(dir_norm + os.sep):
+                        consider(int(port), len(dir_norm))
+                wvproj = mapping.get("wvproj")
+                if wvproj:
+                    wvproj_norm = _normalize_path_value(wvproj)
+                    if norm == wvproj_norm:
+                        consider(int(port), len(wvproj_norm))
+            for instance in discovery.get("instances") or []:
+                port = instance.get("port")
+                if port is None:
+                    continue
+                for value2 in (
+                    instance.get("activeProjectPath"),
+                    instance.get("bindDir"),
+                ):
+                    if not value2:
+                        continue
+                    norm2 = _normalize_path_value(value2)
+                    if norm == norm2 or norm.startswith(norm2 + os.sep):
+                        consider(int(port), len(norm2))
+        if len(best_ports) == 1:
+            return next(iter(best_ports))
+        if len(best_ports) > 1:
+            raise TargetError(
+                "The path arguments match multiple MRS instances: "
+                + ", ".join(f"mrs-{port}" for port in sorted(best_ports))
+                + ". Pass mrsTarget explicitly."
+            )
+        return None
+
+    def _resolve_target_port(
+        self,
+        name: str,
+        target: Optional[str],
+        arguments: dict,
+    ) -> int:
+        if name == "ide-get-task-status" and not target:
+            task_id = arguments.get("taskId") if isinstance(arguments, dict) else None
+            if isinstance(task_id, str):
+                mapped = self._mapped_task_port(task_id)
+                if mapped is not None:
+                    return mapped
+        discovery = self._ensure_discovery()
+        if target:
+            port = self._find_target_port(discovery, target)
+            if port is not None:
+                return port
+            discovery = self._refresh_discovery()
+            port = self._find_target_port(discovery, target)
+            if port is not None:
+                return port
+            raw = str(target).strip()
+            if self._target_looks_like_path(raw):
+                target_norm = _normalize_path_value(raw)
+                for project in discovery.get("unmappedProjects") or []:
+                    project_dir = project.get("projectDir")
+                    wvproj = project.get("wvproj")
+                    if (
+                        project_dir
+                        and (
+                            target_norm == _normalize_path_value(project_dir)
+                            or target_norm.startswith(
+                                _normalize_path_value(project_dir) + os.sep
+                            )
+                        )
+                    ) or (
+                        wvproj
+                        and target_norm == _normalize_path_value(wvproj)
+                    ):
+                        raise TargetError(
+                            f"Project target '{target}' was found on disk "
+                            f"({wvproj or project_dir}) but is not open in any running "
+                            "MRS instance. Open it in an MRS window first, then call "
+                            "mrs-discover again.\n" + self._target_help(discovery)
+                        )
+            raise TargetError(
+                f"Unknown mrsTarget '{target}'. Pass an instanceId/port, project "
+                "directory, .wvproj path, or unique project name from mrs-discover.\n"
+                + self._target_help(discovery)
+            )
+        instances = discovery.get("instances") or []
+        if not instances:
+            raise TargetError(
+                "No running MRS instance was found. Start MounRiver Studio 3 with "
+                "a project open, then call mrs-discover."
+            )
+        if len(instances) == 1:
+            return int(instances[0]["port"])
+        inferred = self._infer_port_from_arguments(discovery, arguments)
+        if inferred is not None:
+            return inferred
+        raise TargetError(
+            "Multiple MRS instances are running; pass mrsTarget on this tool call. "
+            + self._target_help(discovery)
+        )
+
+    # ---------- silent-build argument helpers ----------
+    def _project_from_arguments(
+        self, arguments: dict, target: Optional[str] = None
+    ) -> Path:
         raw = arguments.get("projectPath") if isinstance(arguments, dict) else None
         if isinstance(raw, str) and raw.strip():
             value = raw.strip().strip('"').strip("'")
@@ -971,13 +2292,19 @@ class MRSBridge:
                     f"projectPath does not exist or is not a directory: {raw!r}"
                 )
             return project.resolve()
-        result = self._remote_call("ide-get-projectToOperate", {})
+        try:
+            port = self._resolve_target_port(SILENT_BUILD_TOOL, target, arguments)
+            result = self._call_port(port, "ide-get-projectToOperate", {})
+        except TargetError as exc:
+            raise SilentBuildError(str(exc)) from exc
         return _parse_project_path(result)
 
-    def _start_silent_build_from_arguments(self, arguments: dict) -> dict:
+    def _start_silent_build_from_arguments(
+        self, arguments: dict, target: Optional[str] = None
+    ) -> dict:
         log("warning: deprecated tool mrs-silent-build was invoked")
         try:
-            project = self._project_from_arguments(arguments)
+            project = self._project_from_arguments(arguments, target=target)
         except SilentBuildError as exc:
             return _with_deprecation_warning(_tool_error(str(exc)))
         clean = bool(arguments.get("clean")) if isinstance(arguments, dict) else False
@@ -1116,26 +2443,70 @@ class MRSBridge:
             "isError": False,
         }
 
-    def call_tool(self, name: str, arguments: dict) -> dict:
-        if name == "ide-get-task-status":
-            task_id = arguments.get("taskId") if isinstance(arguments, dict) else None
-            local = self._local_task_status(
-                task_id if isinstance(task_id, str) else None
+    # ---------- MCP entry points ----------
+    def list_tools(self) -> dict:
+        discovery = self._run_discovery(force=True)
+        instances = discovery.get("instances") or []
+        if not instances:
+            detail = "; ".join(discovery.get("warnings") or [])
+            raise BridgeError(
+                "No running MounRiver Studio 3 mrs-ide-tools endpoint was found; "
+                "is MRS running with a project open?"
+                + (f" Details: {detail}" if detail else "")
             )
-            if local is not None:
-                return local
+        last_error: Optional[BaseException] = None
+        for instance in instances:
+            port = int(instance["port"])
+            try:
+                result = self._list_tools_from_instance(port)
+                merged = _merge_tool_list(result)
+                log(
+                    f"tools/list forwarded from mrs-{port} "
+                    f"({len(result.get('tools') or [])} MRS tools; "
+                    f"exposing {len(merged.get('tools') or [])} tools)"
+                )
+                return merged
+            except Exception as exc:
+                last_error = exc
+                log(f"tools/list from mrs-{port} failed: {exc}")
+                continue
+        raise BridgeError(f"unable to list MRS IDE tools: {last_error}")
+
+    def call_tool(self, name: str, arguments: dict) -> dict:
+        args = dict(arguments) if isinstance(arguments, dict) else {}
+        target = args.pop(TARGET_PROP, None)
+        if target is not None and not isinstance(target, str):
+            target = str(target)
+        if name == "ide-get-task-status":
+            task_id = args.get("taskId")
+            if isinstance(task_id, str):
+                local = self._local_task_status(task_id)
+                if local is not None:
+                    return local
         if name == SILENT_BUILD_TOOL:
-            return self._start_silent_build_from_arguments(arguments)
-        return self._remote_call(name, arguments)
+            return self._start_silent_build_from_arguments(args, target=target)
+        if name == MRS_DISCOVER_TOOL:
+            return self._discover_tool(args)
+        try:
+            port = self._resolve_target_port(name, target, args)
+        except TargetError as exc:
+            return _tool_error(str(exc))
+        return self._call_port(port, name, args)
+
+
+_OUTPUT_LOCK = threading.Lock()
 
 
 def _send(message: dict) -> None:
     # ASCII-only JSON avoids any Windows console code page or BOM issues on
     # the MCP stdio framing. The MCP client decodes the escapes.
-    sys.stdout.write(
-        json.dumps(message, ensure_ascii=True, separators=(",", ":")) + "\n"
-    )
-    sys.stdout.flush()
+    # Thread-safe: requests are handled concurrently so calls to different
+    # MRS instances (e.g. parallel debugging of several boards) do not block
+    # each other.
+    data = json.dumps(message, ensure_ascii=True, separators=(",", ":")) + "\n"
+    with _OUTPUT_LOCK:
+        sys.stdout.write(data)
+        sys.stdout.flush()
 
 
 def _handle_request(message: dict, bridge: MRSBridge) -> dict:
@@ -1170,19 +2541,63 @@ def _handle_request(message: dict, bridge: MRSBridge) -> dict:
     raise JsonRpcError(-32601, f"Method not found: {method}")
 
 
-def _env_forced_port() -> Optional[int]:
-    value = os.environ.get("MRS_IDE_MCP_PORT", "").strip()
-    if not value:
+def _env_forced_ports() -> Optional[list[int]]:
+    multi = os.environ.get("MRS_IDE_MCP_PORTS", "").strip()
+    if multi:
+        ports: list[int] = []
+        for part in multi.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                ports.append(int(part))
+            except ValueError:
+                raise BridgeError(f"invalid MRS_IDE_MCP_PORTS value: {multi!r}")
+        if not ports:
+            raise BridgeError(f"invalid MRS_IDE_MCP_PORTS value: {multi!r}")
+        return ports
+    single = os.environ.get("MRS_IDE_MCP_PORT", "").strip()
+    if not single:
         return None
     try:
-        return int(value)
+        return [int(single)]
     except ValueError:
-        raise BridgeError(f"invalid MRS_IDE_MCP_PORT value: {value!r}")
+        raise BridgeError(f"invalid MRS_IDE_MCP_PORT value: {single!r}")
 
 
-def serve(forced_port: Optional[int]) -> int:
-    bridge = MRSBridge(forced_port)
-    log("stdio MCP server started")
+def _dispatch_message(message: dict, bridge: MRSBridge) -> None:
+    try:
+        result = _handle_request(message, bridge)
+        _send({"jsonrpc": "2.0", "id": message["id"], "result": result})
+    except JsonRpcError as exc:
+        _send({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "error": {"code": exc.code, "message": exc.message},
+        })
+    except Exception as exc:
+        log(f"error handling {message.get('method')}: {exc!r}")
+        _send({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "error": {"code": -32603, "message": f"Internal error: {exc}"},
+        })
+
+
+def serve(forced_ports: Optional[list[int]]) -> int:
+    bridge = MRSBridge(forced_ports)
+    log("stdio MCP server started (multi-instance discovery)")
+    # Each request runs in its own daemon thread so a slow call to one MRS
+    # instance does not block calls to another instance. Bound concurrency so a
+    # misbehaving client cannot spawn unbounded threads.
+    slots = threading.Semaphore(32)
+
+    def run_one(message: dict) -> None:
+        try:
+            _dispatch_message(message, bridge)
+        finally:
+            slots.release()
+
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -1200,48 +2615,48 @@ def serve(forced_port: Optional[int]) -> int:
         # notifications/cancelled need no response.
         if message.get("id") is None:
             continue
-        try:
-            result = _handle_request(message, bridge)
-            _send({"jsonrpc": "2.0", "id": message["id"], "result": result})
-        except JsonRpcError as exc:
-            _send({
-                "jsonrpc": "2.0",
-                "id": message["id"],
-                "error": {"code": exc.code, "message": exc.message},
-            })
-        except Exception as exc:
-            log(f"error handling {message.get('method')}: {exc!r}")
-            _send({
-                "jsonrpc": "2.0",
-                "id": message["id"],
-                "error": {"code": -32603, "message": f"Internal error: {exc}"},
-            })
+        slots.acquire()
+        thread = threading.Thread(
+            target=run_one,
+            args=(message,),
+            name=f"mcp-request-{message.get('id')}",
+            daemon=True,
+        )
+        thread.start()
     log("stdin closed; exiting")
-    bridge._close_client()
+    bridge.close_all()
     return 0
 
 
 def main() -> int:
     configure_stdio()
     parser = argparse.ArgumentParser(
-        description="Bridge MounRiver Studio 3 IDE tools to an MCP stdio client."
+        description=(
+            "Bridge one or more MounRiver Studio 3 IDE instances to an MCP "
+            "stdio client."
+        )
     )
     parser.add_argument(
         "--port",
         type=int,
         default=None,
-        help="force an MRS mrs-ide-tools port (otherwise auto-discover)",
+        help=(
+            "force a single MRS mrs-ide-tools port (otherwise auto-discover; "
+            "use MRS_IDE_MCP_PORTS for an explicit multi-instance port list)"
+        ),
     )
     args = parser.parse_args()
-    forced_port = args.port
-    if forced_port is None:
+    forced_ports: Optional[list[int]]
+    if args.port is not None:
+        forced_ports = [args.port]
+    else:
         try:
-            forced_port = _env_forced_port()
+            forced_ports = _env_forced_ports()
         except BridgeError as exc:
             log(str(exc))
             return 2
     try:
-        return serve(forced_port)
+        return serve(forced_ports)
     except KeyboardInterrupt:
         return 0
     except Exception as exc:

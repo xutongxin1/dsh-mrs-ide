@@ -8,7 +8,10 @@
 #   - MRS_PYTHON overrides the Python interpreter; otherwise standard MRS 3 path.
 #   - MRS_BRIDGE overrides the bridge script; otherwise the bridge is located
 #     inside this package under a DSH profile's node_modules.
-#   - MRS_IDE_MCP_PORT is forwarded to the bridge to select one MRS window.
+#   - MRS_IDE_MCP_PORT (legacy single-port restriction) and MRS_IDE_MCP_PORTS
+#     (comma-separated explicit SSE ports) are forwarded to the bridge. Leave both
+#     unset to auto-discover all running MRS windows for multi-MRS operation.
+#   - MRS_OPENCODE_CONFIG_DIR optionally overrides the state/mcp-bind directory.
 #   - MRS_ROOT is forwarded for the deprecated mrs-silent-build compatibility tool.
 - insert:
     - id: mrs-ide-bridge
@@ -43,6 +46,8 @@
           PYTHONIOENCODING: 'utf-8'
           PYTHONUTF8: '1'
           MRS_IDE_MCP_PORT: !!js process.env.MRS_IDE_MCP_PORT || ''
+          MRS_IDE_MCP_PORTS: !!js process.env.MRS_IDE_MCP_PORTS || ''
+          MRS_OPENCODE_CONFIG_DIR: !!js process.env.MRS_OPENCODE_CONFIG_DIR || ''
           MRS_ROOT: !!js process.env.MRS_ROOT || ''
         toolLoading: on-demand
         failOnStartupError: false

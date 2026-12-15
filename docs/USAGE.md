@@ -1,31 +1,35 @@
 # 使用说明
 
-本文说明安装完成后如何通过 DSH 操作当前打开的 MRS 工程。完整的行为约束见 [skills/mrs-ide/SKILL.md](../skills/mrs-ide/SKILL.md)。
+本文说明安装完成后如何通过 DSH 操作一个或多个打开的 MRS 工程。多 MRS 映射与多板同步调试细节见 [MULTI_MRS.md](MULTI_MRS.md)；完整的行为约束见 [skills/mrs-ide/SKILL.md](../skills/mrs-ide/SKILL.md)。
 
 ## 1. 连接模型
 
 安装并启用插件后：
 
-- DSH 中出现 MCP 服务 `mrs_ide`，它包装了当前打开的 MRS 3 工程的 `mrs-ide-tools`；另保留一个已弃用（DEPRECATED）的本地 make 兼容工具 `mrs-silent-build`（仅为向后兼容，不要使用）。
+- DSH 中出现 MCP 服务 `mrs_ide`，它包装了当前运行的**一个或多个** MRS 3 窗口的 `mrs-ide-tools`；另提供桥接器内置的发现工具 `mrs-discover`，以及一个已弃用（DEPRECATED）的本地 make 兼容工具 `mrs-silent-build`（仅为向后兼容，不要使用）。
 - 原始工具名如 `ide-get-root-type` 在 DSH 中变成 `mcp__mrs_ide__ide-get-root-type`。
-- 因为工具数量较多（实测 MRS 87 个 + 桥接器保留的已弃用兼容工具 1 个，共 88 个），插件使用按需加载（`toolLoading: on-demand`）。调用任何工具前，先通过 `mcp__mrs_ide__load_tools` 加载本次需要的工具，不要加载 `mrs-silent-build`：
+- 因为工具数量较多（实测 MRS 87 个 + `mrs-discover` + 桥接器保留的已弃用兼容工具 1 个，共 89 个），插件使用按需加载（`toolLoading: on-demand`）。调用任何工具前，先通过 `mcp__mrs_ide__load_tools` 加载本次需要的工具，不要加载 `mrs-silent-build`：
 
   ```json
-  {"tools": ["ide-get-root-type", "ide-get-projectToOperate", "ide-build-project", "ide-get-task-status"]}
+  {"tools": ["mrs-discover", "ide-get-root-type", "ide-get-projectToOperate", "ide-build-project", "ide-get-task-status"]}
   ```
 
+- 每个 MRS 工具都支持可选参数 `mrsTarget`，用于选择 MRS 实例；单实例时可省略，多实例时请对每次调用显式传入（推荐 `instanceId`，如 `mrs-52053`，或工程目录/`.wvproj` 路径）。
 - 插件随包注册 `mrs-ide` skill，Agent 应在处理 MRS 任务前加载它。
 
 桥接器不会把 MRS 窗口切到前台，也不会调用 MRS CLI。所有 MRS 操作都通过本机回环 MCP 接口完成；编译默认使用 **MRS 自身构建流程**。为避免 MRS 默认的独立构建进度窗口跳到前台，请把 MRS 的 `mrsplugin.build.progressbarType` 设为 `Notification`（见 5.2 和 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)）。
 
 ## 2. 工程确认（每个任务开始前）
 
-1. 调用 `ide-get-root-type`：
+**多实例任务（重要）**：先用 `mrs-discover` 获取工程 ↔ MRS 实例 ↔ SSE 映射，再对每个目标带 `mrsTarget` 操作；具体输出与规则见 [MULTI_MRS.md](MULTI_MRS.md)。单实例任务可按下面的旧流程，也可先 `mrs-discover` 核对。
+
+1. 调用 `ide-get-root-type`（多实例时带 `mrsTarget`）：
    - 单工程：直接得到当前工程。
    - 解决方案：按用户目标选择工程；必要时用 `ide-get-projectToOperate({ "projectName": "..." })` 聚焦到指定工程。
    - 仅源码目录（无工程）：工程级工具不可用，告知用户。
-2. 调用 `ide-get-projectToOperate` 获取工程目录。
+2. 调用 `ide-get-projectToOperate`（多实例时带 `mrsTarget`）获取工程目录。
 3. 只操作这个工程。DSH 工作目录与 MRS 工程目录通常不同，不能混用。
+4. 多实例时不要依赖“当前活动窗口”；用 `mrs-discover` 的 `mappings` 确认目标实例。若目标工程只在 `unmappedProjects` 中，请用户在 MRS 中打开它并新建独立窗口，再重新发现。
 
 如果用户想操作的工程不是 MRS 当前打开的工程，请让用户在 MRS 中打开该工程，而不是自行切换工程（`ide-open-project` 等会改变 IDE 状态，且可能影响用户正在做的工作）。
 
@@ -40,7 +44,7 @@ MRS 中许多工程操作是异步的。典型返回：
 必须按以下方式处理：
 
 1. 从返回文本中取出 `ID:` 后面的 taskId。taskId 通常不在结构化字段里。
-2. 调用 `ide-get-task-status` 轮询。MRS 内部任务（包括默认的 `ide-build-project` / `ide-rebuild-project`）间隔**不少于 10 秒**。
+2. 调用 `ide-get-task-status` 轮询。MRS 内部任务（包括默认的 `ide-build-project` / `ide-rebuild-project`）间隔**不少于 10 秒**。多实例时桥接器会按 taskId 自动路由到提交实例；无法确定或任务来自旧会话时，加上对应 `mrsTarget`。
 
    ```json
    {"taskId": "task_ide-get-project-chipType_1797256237199_5ae08206"}
@@ -57,10 +61,11 @@ MRS 中许多工程操作是异步的。典型返回：
 
 ## 4. 常用工具
 
-下表为常见工具；实际 schema、描述和完整工具列表以 DSH 加载后的 `mcp__mrs_ide__load_tools` 及工具定义为准（MRS 87 个工具 + 已弃用的 `mrs-silent-build` 兼容工具）。描述中含“耗时操作，返回 taskId，需轮询状态”的均为异步工具。
+下表为常见工具；实际 schema、描述和完整工具列表以 DSH 加载后的 `mcp__mrs_ide__load_tools` 及工具定义为准（MRS 87 个工具 + `mrs-discover` + 已弃用的 `mrs-silent-build` 兼容工具）。描述中含“耗时操作，返回 taskId，需轮询状态”的均为异步工具。所有 MRS 工具均额外接受可选 `mrsTarget`。
 
 | 原始工具名 | 用途 | 备注 |
 |---|---|---|
+| `mrs-discover` | 发现 MRS 实例/SSE、活动工程与 `.wvproj`，返回工程 ↔ 实例 ↔ SSE 映射 | 桥接器内置；可选 `roots`、`maxDepth`；只读 |
 | `ide-get-root-type` | 获取资源管理树根类型（单工程/解决方案/仅源码目录） | 同步返回 |
 | `ide-get-projectToOperate` | 获取当前工程/指定工程路径 | 同步返回；可带 `projectName` |
 | `ide-get-active-document` | 获取当前活动编辑器文档路径 | 同步返回 |
@@ -89,6 +94,7 @@ MRS 中许多工程操作是异步的。典型返回：
 说明：
 
 - 仅查询时不要顺手编译、改代码或动硬件。
+- 多实例时对每次 MRS 调用传 `mrsTarget`；不要用无目标的调用跨窗口操作。
 - 写操作前先读取文件确认上下文；修改后确认磁盘内容。
 - `.cproject`、`.project` 等工程文件优先使用 MRS 专用工具，不要直接手改。
 - 编译默认走 MRS 自身构建；桥接器不会在用户不知情时把 `ide-build-project` / `ide-rebuild-project` 换成静默 make。
@@ -103,8 +109,8 @@ MRS 中许多工程操作是异步的。典型返回：
 
 示例请求：“看看当前 MRS 工程是什么芯片、主要文件结构，别改东西。”
 
-1. 加载工具：`ide-get-root-type`、`ide-get-projectToOperate`、`ide-get-project-chipType`、`ide-get-projectStructure`、`ide-get-task-status`。
-2. `ide-get-root-type`、`ide-get-projectToOperate` 确认工程。
+1. 加载工具：`mrs-discover`、`ide-get-root-type`、`ide-get-projectToOperate`、`ide-get-project-chipType`、`ide-get-projectStructure`、`ide-get-task-status`。
+2. 先 `mrs-discover`（多实例/多板时必需；单实例也可用），再按目标带 `mrsTarget` 调用 `ide-get-root-type`、`ide-get-projectToOperate` 确认工程。
 3. 对 `ide-get-project-chipType`、`ide-get-projectStructure` 等异步工具，轮询对应 taskId。
 4. 汇总结果，不执行写操作。
 
@@ -112,7 +118,7 @@ MRS 中许多工程操作是异步的。典型返回：
 
 示例请求：“把当前工程 `User/Main.c` 里的 xxx 改成 yyy，编译并报告结果。”
 
-1. 确认工程路径。
+1. 确认工程路径（多实例时先 `mrs-discover`，后续调用带 `mrsTarget`）。
 2. 先读取目标文件，确认 `oldString` 唯一且精确匹配。
 3. 加载 `ide-edit`，调用：
 
@@ -126,7 +132,7 @@ MRS 中许多工程操作是异步的。典型返回：
 
    轮询编辑任务至终态；检查返回日志和文件内容。MRS 会保留源文件编码与换行风格（实测 `ide-edit` 保留了 GB18030 + CRLF）。
 4. 确认 MRS 的 `mrsplugin.build.progressbarType` 为 `Notification`（设置路径：Settings → Build → ProgressBar Type → Notification；或编辑 MRS 用户 `settings.json`）。如果用户还没设置且不希望窗口跳到前台，先提示其设置。
-5. 加载 `ide-build-project` 与 `ide-get-task-status`，调用增量编译；需要清空重编则加载 `ide-rebuild-project`。轮询到终态后检查日志中的错误、警告和 `FLASH` / `RAM` 统计。
+5. 加载 `ide-build-project` 与 `ide-get-task-status`，调用增量编译（多实例时带 `mrsTarget`）；需要清空重编则加载 `ide-rebuild-project`。轮询到终态后检查日志中的错误、警告和 `FLASH` / `RAM` 统计。
 
    ```json
    {}
@@ -140,21 +146,35 @@ MRS 中许多工程操作是异步的。典型返回：
 
 示例请求：“把当前工程烧录到板子上并启动调试。”
 
-1. 仅在用户明确要求时进行。
-2. 先用 `ide-check-link-status` 确认 WCH-Link；失败则报告并停止。
-3. 需要时调用 `ide-check-mcu-type-match`、`ide-check-before-debug`。
-4. 使用 `ide-download-project` / `ide-start-debug-project` 等并轮询任务状态。
-5. 下载/调试未被静默化：它们仍走 MRS 的下载/调试流程，可能显示或激活 MRS 窗口；`Notification` 设置只覆盖构建进度窗口，不能保证下载/调试无窗口。
-6. 遇到 `waiting_user` 或 IDE 弹窗时，告诉用户在 MRS 界面确认；不要自动点击或切前台。
-7. 不要在未获授权时调用擦除、读保护、断电清空（`ide-code-flash-by-*`、`ide-check-enable-read-protect` 等）。
+1. 仅在用户明确要求时进行，并确认授权覆盖哪些目标（多板时逐个目标）。
+2. 多实例时先 `mrs-discover` 建立映射，后续调用都带各自 `mrsTarget`。
+3. 对每个目标分别用 `ide-check-link-status` 确认 WCH-Link；失败则报告并停止该目标。多板时请用户确认每个 MRS 窗口的探针/板子对应关系。
+4. 需要时调用 `ide-check-mcu-type-match`、`ide-check-before-debug`（仍按目标分别做）。
+5. 使用 `ide-download-project` / `ide-start-debug-project` 等并轮询任务状态。
+6. 下载/调试未被静默化：它们仍走 MRS 的下载/调试流程，可能显示或激活 MRS 窗口；`Notification` 设置只覆盖构建进度窗口，不能保证下载/调试无窗口。
+7. 遇到 `waiting_user` 或 IDE 弹窗时，告诉用户在 MRS 界面确认；不要自动点击或切前台。
+8. 不要在未获授权时调用擦除、读保护、断电清空（`ide-code-flash-by-*`、`ide-check-enable-read-protect` 等）。
 
-### 5.4 多个 MRS 窗口
+### 5.4 多 MRS / 多芯片 / 多板子同步调试
 
-如果同时打开多个 MRS 窗口，桥接器发现多个可用端点时会报错并列出候选端口。设置环境变量 `MRS_IDE_MCP_PORT` 为目标窗口的端口后重载插件。不要让工具自行猜测操作哪个窗口。
+完整流程见 [MULTI_MRS.md](MULTI_MRS.md)；要点：
+
+1. 每个目标工程建议单独一个 MRS 窗口；多窗口打开后调用 `mrs-discover`（可传 `roots` 扫描 `.wvproj`）。
+2. 从 `mappings` 为每个芯片/板子选定 `mrsTarget`（推荐 `instanceId` 或工程目录/`.wvproj`）。若两个目标映射到同一个实例，先询问用户或调整为每工程一窗口。
+3. 逐目标调用 `ide-check-link-status`、必要时 `ide-check-mcu-type-match`、`ide-check-before-debug`；由用户确认探针/板子归属。
+4. 逐目标调用 `ide-start-debug-project` 并轮询任务到终态。
+5. 同步操作：对每个目标用同一调试工具 + 各自 `mrsTarget`（如 `ide-debug-pause`、`ide-debug-continue`、`ide-debug-step-over`、`ide-debug-read-variable` 等）。不同目标的调用可并行发出；桥接器并发处理并按实例串行化。每次操作后核对所有目标的返回/状态。
+6. 结束时逐目标 `ide-stop-debug-project`，确认调试会话已停止。
+7. 桥接器不提供硬件级同步屏障/周期精确触发；“同步”是工具调用层的协调。映射不代表 WCH-Link/板子归属。
+
+### 5.5 多个 MRS 窗口（v0.2.0+）
+
+v0.2.0 起，桥接器自动发现所有 MRS IDE MCP 端点，不再因多个端点而报错。使用 `mrs-discover` 获取映射，并在每次 MRS 工具调用中传 `mrsTarget`。不要再用 `MRS_IDE_MCP_PORT` 来绕过“multiple endpoints”错误；如果旧配置里设置了该变量，多实例使用前请移除。只有自动发现异常或需要固定端口集合时，才设置 `MRS_IDE_MCP_PORTS=portA,portB`。
 
 ## 6. 错误与边界
 
 - **工具调用返回 `isError` 或失败文本**：如实报告；不要将其描述为成功。
+- **多实例映射/`mrsTarget` 问题**：目标未知、歧义、匹配多个实例、工程未打开或映射冲突时，重新 `mrs-discover` 并询问用户；不要猜测端口或切换窗口。详见 [MULTI_MRS.md](MULTI_MRS.md) 与 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。
 - **`ide-edit` 失败**：停止并按返回原因报告；不要用文件工具绕过（除非用户明确要求）。
 - **编译时 MRS 窗口跳到前台**：先检查 `mrsplugin.build.progressbarType` 是否为 `Notification`；详见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 第 8 节。不要改用已弃用的 `mrs-silent-build`。
 - **看到/误调用 `mrs-silent-build`**：该工具已弃用，仅为向后兼容保留；不要使用，改用 `ide-build-project` / `ide-rebuild-project`。

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.0 — 2026-12-15
+
+Multi-MRS / multi-chip / multi-board support with `.wvproj` discovery and automatic project ↔ MRS instance ↔ SSE mapping.
+
+- Bridge (`bridge/mrs_sse_bridge.py`):
+  - Discovers all live MRS `mrs-ide-tools` SSE endpoints (process listeners, `mrs-serve-state.json`, `mcp-bind/*.json`, `/health` validation) instead of failing when more than one endpoint exists.
+  - Probes each MRS instance read-only via `ide-get-root-type` and `ide-get-projectToOperate` to determine its active project; maps MRS process/extension-host ancestry to window title/PID where possible.
+  - Adds bridge-local `mrs-discover` tool: scans active project dirs, MRS recent workspaces (`.mrs-workspace`), MCP bind dirs, `%USERPROFILE%\mounriver-studio-projects` and optional `roots` (maxDepth 0–6) for `.wvproj`; returns `instances`, `mappings`, `unmappedProjects`, `searchRoots`, `warnings`.
+  - Adds an optional `mrsTarget` argument to every MRS tool schema. Targets resolve by instanceId (`mrs-<port>`), port, SSE URL, project dir, `.wvproj` path, unique project name, or unique window title; explicit targets are stripped before forwarding to MRS. Without a target, single-instance behavior is unchanged; with multiple instances, the bridge infers from project/file path arguments or errors with a mapping list; it never guesses.
+  - Records MRS task IDs per instance so `ide-get-task-status` auto-routes; concurrent MCP requests are processed in worker threads (up to 32) with per-instance operation locks so different MRS windows can be operated in parallel.
+  - Adds `MRS_IDE_MCP_PORTS` explicit port-list override (and keeps `MRS_IDE_MCP_PORT` as a legacy single-instance restriction); `MRS_OPENCODE_CONFIG_DIR` optionally overrides the state/bind directory.
+  - MRS tool count is now 89 exposed tools (87 MRS + `mrs-discover` + deprecated `mrs-silent-build`). `mrs-silent-build` remains deprecated and unchanged in purpose.
+- Skill, `AGENTS.md`, README, `docs/MULTI_MRS.md` (new), and other docs updated for:
+  - `.wvproj` discovery and project ↔ instance ↔ SSE mapping; one-project-per-window recommendation for strict 1:1;
+  - explicit `mrsTarget` routing for multi-MRS/multi-board operations;
+  - multi-board synchronous debugging workflow with per-target WCH-Link/MCU checks, parallel per-target calls, and no hardware-level sync guarantee;
+  - solution windows, unopened `.wvproj` projects, conflicts, port changes, and legacy env vars.
+- Verification:
+  - Real environment (single MRS window, CH587W): `mrs-discover` mapped CH587W ↔ `mrs-52053` ↔ `http://127.0.0.1:52053/sse` with `CH587W.wvproj`; explicit `mrsTarget` routing by instanceId/project dir and single-instance default calls worked; task ID recording/polling worked.
+  - Mock multi-instance integration: two local fake MRS SSE servers + temporary `.wvproj` projects; verified 2-instance discovery/mapping, target forms, ambiguity/unknown/unopened errors, `projectPath`/`filePath` inference, task routing, and concurrent calls (two 0.6s calls overlapped in ~0.6s).
+  - Mock solution-window test: single fake MRS instance with two `.wvproj` projects under a solution root; verified both projects map to the same instance/SSE endpoint and target routing by the non-active project name/`.wvproj`.
+  - Real multi-window MRS + multiple WCH-Link boards was **not** tested (only one MRS window and no WCH-Link in the test environment); see `docs/VERIFICATION.md`.
+- Unchanged: original MRS build is the default; `mrsplugin.build.progressbarType = Notification` guidance; `mrs-silent-build` remains deprecated.
+
 ## 0.1.3 — 2026-12-15
 
 - Deprecated the bridge-local `mrs-silent-build` tool:

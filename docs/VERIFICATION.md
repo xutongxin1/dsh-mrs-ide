@@ -1,8 +1,8 @@
 # 验证记录
 
-验证日期：2026-12-14（v0.1.0）；2026-12-15（v0.1.1 静默构建、v0.1.2 原 MRS 构建与构建窗口调查、v0.1.3 弃用 mrs-silent-build）
+验证日期：2026-12-14（v0.1.0）；2026-12-15（v0.1.1 静默构建、v0.1.2 原 MRS 构建与构建窗口调查、v0.1.3 弃用 mrs-silent-build、v0.2.0 多 MRS 发现/映射与多实例路由）
 
-环境：Windows；MounRiver Studio 3（安装版本 3.0.0；当前工程 `obj/makefile` 头部为 `MRS Version: 3.1.0`）；DeepSeek Harness `0.3.0-rc.2`；CH592F 测试工程；CH587W 活动工程。
+环境：Windows；MounRiver Studio 3（安装版本 3.0.0；当前工程 `obj/makefile` 头部为 `MRS Version: 3.1.0`）；DeepSeek Harness `0.3.0-rc.2`；CH592F 测试工程；CH587W 活动工程。v0.2.0 多实例验证使用真实单 MRS 窗口 + 两个本地模拟 MRS SSE 实例（未使用真实双窗口/硬件）。
 
 ## 已验证
 
@@ -135,6 +135,66 @@ v0.1.1 曾通过直接启动桥接器（stdio JSON-RPC）在 CH592F 测试工程
 - 已将 v0.1.3 bridge/skill 同步到当前 profile 的本地原型插件并重载；DSH 的按需工具目录显示 `mrs-silent-build: DEPRECATED — ...`，用户级 skill 已更新为“不要使用 mrs-silent-build”。
 - 原 MRS 构建路由和 `mrsplugin.build.progressbarType = "Notification"` 设置保持不变；v0.1.3 未重新执行构建，沿用 v0.1.2 的构建窗口验证结论。
 
+### 9. 多 MRS 发现、`.wvproj` 映射与多实例路由（v0.2.0）
+
+#### 9.1 真实环境（单 MRS 窗口）
+
+- 当前 MRS 窗口：主窗口 PID `30004`（标题 `CH587W - MounRiver Studio`），扩展宿主 PID `33196`，MRS IDE MCP SSE 端口 `52053`（`/health`：`tools=87`、`transport=sse`）。
+- 运行新桥接器（`MRS_IDE_MCP_PORT`/`MRS_IDE_MCP_PORTS` 均未设置）：
+  - `initialize`：`serverInfo = mrs-ide-bridge / 0.2.0`；instructions 包含 `mrs-discover`、`mrsTarget` 与多实例说明。
+  - `tools/list`：89 个工具（MRS 87 + `mrs-discover` + 已弃用的 `mrs-silent-build`）；MRS 工具 schema 均含 `mrsTarget`；`mrs-discover` 无 `mrsTarget`。
+  - `mrs-discover`：
+    - `instances` 1 条：`instanceId=mrs-52053`、`port=52053`、`endpoint=http://127.0.0.1:52053/sse`、`pid=33196`、`windowPid=30004`、`windowTitle=CH587W - MounRiver Studio`、`rootKind=project`、`activeProjectPath=C:\GitProject\CH32TidyComponent\Center`、`activeWvproj=...\CH587W.wvproj`、`bindDir` 与活动工程一致；
+    - `mappings` 1 条：`CH587W` ↔ `mrs-52053` ↔ `http://127.0.0.1:52053/sse`（`source=active-project`）；
+    - `unmappedProjects`：找到 `CH592F.wvproj`（未在 MRS 窗口打开）；`warnings` 为空。
+  - `mrsTarget` 路由验证：用 `mrs-52053`、工程目录、`.wvproj` 路径、工程名、SSE URL 调用 `ide-get-root-type` / `ide-get-projectToOperate` 均命中 CH587W；不传 `mrsTarget` 的单实例调用仍按旧行为工作。
+  - 任务映射验证：带 `mrsTarget=mrs-52053` 调用只读异步工具 `ide-get-project-chipType`，桥接器记录 taskId → 52053；随后仅传 `taskId` 调用 `ide-get-task-status` 成功路由到同一实例（该次调用因未传 `projectPath` 返回 MRS 的 `failed`；未触发任何构建/下载/调试）。未执行写操作或硬件操作。
+  - `roots` 扫描验证：调用 `mrs-discover({"roots":["C:\\GitProject"],"maxDepth":3})`，在保持 CH587W 映射不变的同时额外发现 `C:\GitProject` 下 12 个未打开的 `.wvproj` 工程（含 legacy/example/WinUSBDemo 等）并列入 `unmappedProjects`；同一工程被多个扫描根覆盖时正确去重。未打开工程不会被映射到任何 MRS 实例。
+
+#### 9.2 模拟双实例集成测试（两个本地伪 MRS SSE 服务）
+
+测试脚本（临时目录，非仓库文件）启动两个本地 HTTP+SSE 伪 MRS 实例（各自实现 `/health`、`/sse`、`/message`、`initialize`、`tools/list`、`tools/call`），对应两个临时 `.wvproj` 工程（`FAKEPROJ_A`、`FAKEPROJ_B`）和一个未打开工程/额外扫描根；桥接器以 `MRS_IDE_MCP_PORTS=<portA>,<portB>` 启动（强制仅这两个端口）。全部断言通过：
+
+| 检查 | 结果 |
+|---|---|
+| 发现与映射 | 2 个实例、2 条映射；A/B 分别对应各自工程目录与 `.wvproj`；`EXTRA_PROJECT` 与 `FAKEPROJ_C` 出现在 `unmappedProjects` |
+| 目标形式 | `instanceId`、端口、工程名、工程目录、`.wvproj`、SSE URL 均路由到正确实例；`mrsTarget` 未转发给 MRS |
+| 歧义/错误 | 多实例无目标无路径调用 → 报 “Multiple MRS instances” 并列出实例/映射；未知目标 → “Unknown mrsTarget”；未打开工程路径 → 明确提示工程未打开；均未误路由 |
+| 参数推断 | 仅传 `projectPath` 的异步提交按最长工程目录推断到实例 A；仅传 `filePath`（工程内文件）的调用推断到 A |
+| 任务路由 | 分别向 A/B 提交任务后，仅传 `taskId` 轮询 `ide-get-task-status`，均返回各自实例结果（`chipType=FAKE_A` / `FAKE_B`） |
+| 并发 | 同时向 A/B 各发一个 0.6s 延迟调用：两个调用均成功且总耗时约 0.59s（若串行约 1.2s），证实跨实例并发、按实例路由 |
+| 工具列表 | 伪 MRS 5 个工具 + `mrs-discover` + 弃用 `mrs-silent-build` = 7 个；MRS 工具均带 `mrsTarget`；`mrs-discover` 不带 |
+
+测试只访问本机回环伪端点与临时目录，未操作真实 MRS 工程或硬件。测试后清理了临时目录/进程。
+
+#### 9.3 解决方案窗口映射（模拟单实例多工程）
+
+用一个本地伪 MRS 实例模拟解决方案窗口：`ide-get-root-type` 返回 `解决方案, 包含以下工程 PROJ1,PROJ2`，活动工程为 `SolutionRoot/Proj1`；并通过临时 `MRS_OPENCODE_CONFIG_DIR` 的 `mcp-bind` 指向 `SolutionRoot`（扫描根）。结果：
+
+- `instances[0].rootKind=solution`，`activeProjectPath=.../Proj1`，`activeWvproj=.../Proj1.wvproj`，`mappedProjects=[PROJ1, PROJ2]`；
+- `mappings` 将 `PROJ1` 和 `PROJ2` 都映射到同一个 `instanceId`/SSE 端点（`source=active-project` / `solution-workspace`），符合“解决方案窗口可一对多”的说明；
+- 用非活动工程 `PROJ2` 的工程名或 `.wvproj` 路径作为 `mrsTarget`，均可路由到该实例并返回解决方案根类型。
+
+该测试验证了解决方案映射/回退逻辑，但不代表能对同一窗口的两个工程同时独立调试；多板任务仍建议一工程一窗口。
+
+#### 9.4 DSH 安装态同步与原生工具验证（v0.2.0）
+
+- 将 v0.2.0 桥接器同步到当前 profile 的本地原型插件（`@local/dsh-mrs-ide`，`link:` 指向 `mrs-ide-mcp/dsh-bundle`），并同步 `~/.dsh/skills/mrs-ide/SKILL.md`；原型插件 `cordis.patch.yml` 增加 `MRS_IDE_MCP_PORT` / `MRS_IDE_MCP_PORTS` / `MRS_OPENCODE_CONFIG_DIR` 透传。通过禁用/启用 `include:mrs-ide-bridge` 重载 MCP 服务。
+- DSH 重新加载的 MCP instructions 说明：多实例、`mrs-discover`、`mrsTarget`、taskId 自动路由与单实例兼容；按需工具目录出现 `mrs-discover`，`mrs-silent-build` 仍带 DEPRECATED 前缀。
+- 通过 DSH 原生工具验证（仅只读，未执行构建/下载/调试）：
+  - `mcp__mrs_ide__mrs-discover` 返回 `serverVersion=0.2.0`、实例 `mrs-52053`（PID 33196/窗口 PID 30004，`CH587W - MounRiver Studio`）、映射 `CH587W` ↔ `mrs-52053` ↔ `http://127.0.0.1:52053/sse`、`activeWvproj`，以及 `unmappedProjects` 中的 `CH592F`；与直接 stdio 测试一致。
+  - 加载工具后 schema 显示 `mrsTarget` 可选参数；`ide-get-root-type` 带 `{"mrsTarget":"mrs-52053"}` 返回 `单工程 CH587W`；`ide-get-projectToOperate` 带工程目录 `mrsTarget` 返回 `C:\GitProject\CH32TidyComponent\Center`。
+  - `ide-get-project-chipType` 带 `projectPath` + `mrsTarget=mrs-52053` 提交 taskId `task_ide-get-project-chipType_1797330396324_0cf30f33`；随后仅传 `taskId`（不带 `mrsTarget`）调用 `ide-get-task-status`，成功路由并返回 `success` / `读取芯片型号成功,值为: CH587W`。这验证了 DSH 侧 `mrsTarget` 传递、taskId 自动路由与单实例兼容。
+- 只读发现的前台检查：在 DSH 中原生调用 `mrs-discover` 前后各用 `GetForegroundWindow` 采样，前台窗口均为 `DeepSeek Harness`（PID 6940），MRS 窗口未切到前台；`mrs-discover` 不改变活动工程、不执行构建/下载/调试。
+- 当前 profile 仍为本地原型插件同步桥接器/skill，不是从 GitHub 重新安装的 0.2.0 发布包；发布包 `package.json`/`cordis.patch.yml`/`engines.dsh` 的安装路径继续沿用 v0.1.0 的临时副本验证结论。
+
+#### 9.5 尚未在真实多窗口/多板环境验证
+
+- 测试时机器上只有一个真实 MRS 窗口（CH587W），没有第二个真实 MRS 工程窗口；因此真实双窗口的进程/窗口映射（`windowTitle`/`windowPid`）、多窗口活动工程探测并发、真实多实例并发调试未实测。模拟双实例覆盖了桥接器的发现、映射、路由、任务与并发逻辑。
+- 没有连接 WCH-Link/多板硬件；真实多芯片/多板子同步调试、逐目标链路检查、探针归属与硬件级同步尚未验证。`mrs-discover`/`mrsTarget` 只能保证工具调用被路由到对应 MRS 实例，不能保证物理探针/板子归属。
+- 解决方案窗口（单窗口多工程）只做了映射逻辑/回退实现，未在真实解决方案工程上验证；文档建议多板调试使用一工程一窗口。
+- 最小化/隐藏窗口场景下的窗口标题/进程映射未测试；窗口标题为尽力元数据，路由不依赖它。
+
 ## 未验证 / 已知边界
 
 - **未做硬件烧录和调试**：测试时 `ide-check-link-status` 报告未找到 WCH-Link；没有执行下载、擦除、读保护、启动调试等操作。下载/调试仍走 MRS 界面，未做静默化，也未做真实硬件验收。
@@ -142,12 +202,12 @@ v0.1.1 曾通过直接启动桥接器（stdio JSON-RPC）在 CH592F 测试工程
 - **未做反向对照**：未把 `mrsplugin.build.progressbarType` 改回 `Progress Window` 做对照构建；默认会创建独立进度窗口的结论来自 MRS 源码检查及用户此前反馈。
 - **未做屏幕录制/人工目视**：窗口监控基于 100ms 采样的可见顶层窗口/前台窗口；未捕获隐藏窗口、亚采样间隔内的瞬态窗口或纯屏幕提示，实际体感需用户确认。
 - **未在 DSH 完整重启后回归**：通过切换插件条目使新 bridge 进程生效；未做完整退出重启后的持久化验证。
-- **未验证多 MRS 窗口场景**：`MRS_IDE_MCP_PORT` 的逻辑已实现，但测试环境只有一个 MRS 窗口。
+- **未验证真实多 MRS 窗口与多板硬件**：v0.2.0 已用真实单 MRS 窗口 + 两个模拟 MRS SSE 实例验证发现/映射/路由/任务/并发；测试环境只有一个真实 MRS 窗口且没有 WCH-Link，真实双窗口进程映射、多芯片/多板子同步调试与硬件级同步未验证（详见第 9 节）。
 - **未验证非默认 MRS 安装路径**：默认 MRS Python 路径已测试；可通过 `MRS_PYTHON`/`MRS_ROOT` 覆盖，但未对其它路径做实测。
 - **未验证 Web profile 或自定义 DSH_HOME**：仅在 Desktop profile 上安装验证。
 - **未逐一验证 MRS 的全部 87 个工具**：覆盖了常用只读查询、工程结构/属性、编辑、编译；新建工程、下载、调试、驱动/外部工具、属性写入等未逐一验证。
 - **已弃用的 `mrs-silent-build` 未在 v0.1.3 执行成功构建路径**：v0.1.1 曾验证其 clean 构建成功；v0.1.3 只验证了 DEPRECATED 元数据、instructions、缺 makefile 时的弃用警告以及安装态工具目录显示，没有为验证而重新执行该工具的成功构建。
-- **GitHub 发布包 0.1.3 未在当前 profile 重新安装**：安装态验证使用的是同步了同一份 bridge/skill 的本地原型插件；发布包的 `engines.dsh`、自动 skill 注册与可移植路径在 v0.1.0 已用临时副本验证。
+- **GitHub 发布包 0.2.0 未在当前 profile 重新安装**：安装态验证使用的是同步了同一份 bridge/skill 的本地原型插件；发布包的 `engines.dsh`、自动 skill 注册与可移植路径在 v0.1.0 已用临时副本验证，v0.2.0 的 `cordis.patch.yml` 新增环境变量透传未通过 GitHub 安装包单独回归。
 - **未验证 MRS 版本兼容范围**：只在 MRS 3.0.0 上测试。MRS 内部协议、进度设置及构建 UI 实现均未公开，升级后可能变化。
 - **未验证 GitHub 直接安装和 DSH CLI 安装命令**：本次只验证了通过 DSH `plugin_manager` 安装本地目录；CLI/UI/GitHub 规格的安装方式取决于用户 DSH 版本。
 - **未验证多客户端同时写入**：并发测试只覆盖独立只读请求；同一工程的并行写操作应避免。

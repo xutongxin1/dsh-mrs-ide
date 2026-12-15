@@ -8,11 +8,13 @@
 DSH
   └─ @deepseek-ai/dsh-mcp-client（stdio 传输）
        └─ bridge/mrs_sse_bridge.py（标准 MCP stdio 服务）
-            ├─ MRS 扩展宿主进程上的 mrs-ide-tools（legacy HTTP+SSE；默认构建也走这里）
+            ├─ MRS 窗口 A 扩展宿主上的 mrs-ide-tools（legacy HTTP+SSE；默认构建也走这里）
+            ├─ MRS 窗口 B 扩展宿主上的 mrs-ide-tools（legacy HTTP+SSE）
+            ├─ ...（更多 MRS 窗口；v0.2.0 支持多实例发现与 mrsTarget 路由）
             └─ 已弃用（DEPRECATED）的 mrs-silent-build 兼容工具：仅旧调用保留
 ```
 
-DSH 内置的 `@deepseek-ai/dsh-mcp-client` 只支持 `stdio` 和 `streamable-http`，不支持 legacy SSE。桥接器在 DSH 侧模拟一个 stdio MCP 服务，再把 `tools/list` 和 `tools/call` 转发给 MRS 的 SSE 端点。编译使用 MRS 自己的 `ide-build-project` / `ide-rebuild-project`；`mrs-silent-build` 已弃用，仅为向后兼容保留，默认不会被自动使用，也不应再使用。
+DSH 内置的 `@deepseek-ai/dsh-mcp-client` 只支持 `stdio` 和 `streamable-http`，不支持 legacy SSE。桥接器在 DSH 侧模拟一个 stdio MCP 服务，发现多个 MRS 窗口的 SSE 端点，并把 `tools/list` / `tools/call` 转发给选定实例。编译使用 MRS 自己的 `ide-build-project` / `ide-rebuild-project`；`mrs-silent-build` 已弃用，仅为向后兼容保留，默认不会被自动使用，也不应再使用。
 
 ## 2. MRS 本地 MCP 端点（实测）
 
@@ -30,7 +32,7 @@ MRS 的 `mrs-ide-tools` 服务只监听 `127.0.0.1`，以 **legacy HTTP+SSE** �
 - `protocolVersion`: `2024-11-05`
 - `serverInfo`: `{"name":"mrs-ide-tools","version":"1.0.0"}`
 - capabilities: `tools`
-- 工具数量：MRS 自身测试时为 87 个（具体数量随 MRS 版本可能变化）；桥接器还会在 `tools/list` 中保留已弃用的兼容工具 `mrs-silent-build`，DSH 侧共暴露 88 个。
+- 工具数量：MRS 自身测试时为 87 个（具体数量随 MRS 版本可能变化）；桥接器还会在 `tools/list` 中加入 `mrs-discover` 并保留已弃用的兼容工具 `mrs-silent-build`，DSH 侧共暴露 89 个。
 
 当前测试环境中，`/health`、`/sse`、`/message` 不需要鉴权，并且响应头带 `Access-Control-Allow-Origin: *`。因此：
 
@@ -38,7 +40,7 @@ MRS 的 `mrs-ide-tools` 服务只监听 `127.0.0.1`，以 **legacy HTTP+SSE** �
 - 不要将端口转发/暴露到局域网或公网；
 - 不要假设其它进程不能访问它。
 
-## 3. 端口发现
+## 3. 端口发现与多实例映射
 
 MRS 的 IDE MCP 端口不是固定的。测试中曾观察到：
 
@@ -46,17 +48,34 @@ MRS 的 IDE MCP 端口不是固定的。测试中曾观察到：
 - `%USERPROFILE%\.config\opencode\mrs-serve-state.json` 可能缺失；
 - `%USERPROFILE%\.config\opencode\mcp-bind\*.json` 可能保留旧端口；
 - MRS 扩展宿主还会监听模型鉴权端口（例如 `53493`），不能误当作 MCP 端口。
+- 多个 MRS 窗口各自有扩展宿主进程和独立 MCP 端口；一个窗口的扩展宿主 PID 可通过父进程链映射到该窗口的主进程/窗口标题（尽力而为）。
+- `mcp-bind` 文件记录 `dir`/`port`/`pid`，旧条目可能残留；只有通过 `/health` 校验且属于活动实例的端口才会被采用。
 
-桥接器的发现流程：
+桥接器的发现流程（v0.2.0）：
 
-1. 读取 `~/.config/opencode/mrs-serve-state.json` 的 `mcpPort`（存在时）。
-2. 读取 `~/.config/opencode/mcp-bind/*.json` 的 `port`（存在时）。
-3. 通过 `tasklist` 找出 `MounRiver Studio 3.exe` 的 PID，通过 `netstat`（失败时用 PowerShell `Get-NetTCPConnection`）列出这些 PID 在本机回环上监听的端口。
-4. 对每个候选端口请求 `/health`，确认：
+1. 通过 PowerShell/CIM 获取 `MounRiver Studio 3.exe` 进程的 PID、父 PID 与带 `MainWindowTitle` 的窗口；失败时回退到 `tasklist`。
+2. 通过 `netstat`（失败时用 PowerShell `Get-NetTCPConnection`）列出这些 PID 在本机回环上监听的端口，形成 `port → PID` 映射。
+3. 读取 `~/.config/opencode/mrs-serve-state.json` 的 `mcpPort` 与 `mcp-bind/*.json` 的 `port`；这些端口仅作为候选（用于状态/绑定兜底），仍需 `/health` 校验。`mcp-bind` 中与活动端口匹配的 `dir` 作为工程归属提示。
+4. 若设置了 `MRS_IDE_MCP_PORTS`，候选集合被限定为该逗号分隔列表；否则若设置了 `MRS_IDE_MCP_PORT`，限定为该单端口；否则使用全部候选。未设置时自动发现所有活动 MRS 端点。
+5. 对每个候选端口请求 `/health`，确认：
    - `protocol == "mcp"`
    - `transport == "sse"`
    - 工具列表包含 `ide-get-root-type`
-5. 唯一有效端口即目标；多个有效端口时报错并列出候选，要求设置 `MRS_IDE_MCP_PORT`。
+6. 对每个有效端口创建临时 SSE 会话，只读调用 `ide-get-root-type` 与 `ide-get-projectToOperate`（不传 `projectName`，不切换活动工程），解析根类型/工程名与活动工程路径。
+7. 解析 MRS 最近工作区：`%APPDATA%\MounRiver Studio 3\User\workspaceStorage\*\workspace.json` 指向的 `.mrs-workspace` 文件；解析其 `folders` 与 `mrs.workspace.type`。`mcp-bind` 目录、活动工程目录、关联工作区目录及 `%USERPROFILE%\mounriver-studio-projects` 等作为 `.wvproj` 扫描根。
+8. 在扫描根下查找 `.wvproj`（跳过 `.git`/`node_modules`/`obj`/`build` 等，深度上限默认 3、最多 500 个），工程名优先取 `.project` 的 `<name>`，否则取 `.wvproj` 文件名；并关联到实例，生成 `instances`、`mappings`、`unmappedProjects`。
+
+映射规则：
+
+- 每个实例的**当前活动工程**产生一条权威映射（`source: "active-project"`），这是单工程窗口的严格 1:1 映射。
+- 解决方案窗口（`rootKind: "solution"`）会基于 `bindDir`、关联工作区和根类型中的工程名，尝试把同窗口其它工程也映射到该实例；这不是严格 1:1。
+- 活动工程探测失败时，会回退到 `mcp-bind` 目录与根类型工程名进行映射，并在 `error`/`warnings` 中说明。
+- 同一工程匹配多个实例时，保留先到映射并写入 `warnings`；活动工程冲突也会写入 `warnings`。
+- 窗口标题/PID 为尽力识别，仅作展示；路由依赖实例 ID/端口/工程路径，不依赖标题。
+
+`mrs-discover` 可传 `roots`（额外扫描的绝对目录）与 `maxDepth`（0–6，默认 3）。默认扫描不会遍历整个磁盘；未在 MRS 窗口打开的 `.wvproj` 只进入 `unmappedProjects`。
+
+发现是只读的：不构建、不下载、不调试、不打开/切换工程，也不激活 MRS 窗口。
 
 ## 4. 异步任务约定
 
@@ -77,17 +96,43 @@ MRS 的 IDE MCP 端口不是固定的。测试中曾观察到：
 `bridge/mrs_sse_bridge.py`：
 
 - 标准输入/输出使用换行分隔的 JSON-RPC；stdout 仅输出 MCP 消息，日志均写 stderr。
-- 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call` 等基础方法。
-- `initialize` 会根据客户端请求返回协议版本、`serverInfo`（`mrs-ide-bridge` 0.1.3）和简要 instructions。
-- 在收到 `tools/list` / `tools/call` 时再连接 MRS，避免在 DSH 尚未请求工具时占用 SSE 会话。
-- 一次只维护一个到 MRS 的 SSE 会话；连接失败时关闭会话，下次调用重新发现并连接。
+- 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call` 等基础方法；`ping` 等基础方法不依赖 MRS。
+- `initialize` 会根据客户端请求返回协议版本、`serverInfo`（`mrs-ide-bridge` 0.2.0）和简要 instructions（含多实例发现、`mrs-discover`、`mrsTarget`、构建与调试规则）。
+- `tools/list` 触发一次强制发现，并从第一个可用的 MRS 实例获取工具列表；随后为每个 MRS 工具 schema 注入可选字符串属性 `mrsTarget`，并追加 `mrs-discover` 与已弃用的 `mrs-silent-build`（共 87 + 2 = 89 个，随 MRS 工具数变化）。`mrs-silent-build` 的描述以 `DEPRECATED —` 开头；不会改写或替换 `ide-build-project` / `ide-rebuild-project`。
+- `tools/call` 先取出 `mrsTarget`（不转发给 MRS），按目标解析到 SSE 端口，再通过该端口的持久 SSE 会话转发。单实例且未传目标时默认使用该实例；多实例且无法从路径参数/任务映射推断时返回错误，不随机选择窗口。
+- 每个 MRS 端口维护独立的 `MrsSseClient` 与操作锁；不同端口可并行，同一端口的操作串行化。连接失败时只关闭该端口会话，下次调用重新发现/连接。
+- 发现结果在进程内缓存 20 秒；显式 `mrsTarget` 未命中、`mrs-discover` 调用、`tools/list` 会强制刷新。目标路径命中 `unmappedProjects` 时给出“工程未打开”错误。
 - 对 SSE 的 `endpoint` 事件做本地回环校验，拒绝非回环或非同端口的消息地址。
 - 子进程调用（`tasklist` / `netstat` / PowerShell）使用 `CREATE_NO_WINDOW`，避免弹出控制台。
-- `tools/list` 在 MRS 的 87 个工具之后保留已弃用的 `mrs-silent-build`，其描述以 `DEPRECATED —` 开头。它**不会**改写或替换 `ide-build-project` / `ide-rebuild-project`；这两个工具原样转发给 MRS。
 - 只有显式调用 `mrs-silent-build` 时，桥接器才会创建本地构建任务；提交文本和任务日志都会带弃用警告。`ide-get-task-status` 优先匹配本地任务，其余转发给 MRS。
 - 不调用 MRS CLI、窗口管理或焦点相关 API。
 
-### 5.1 已弃用（DEPRECATED）的本地 make 兼容工具
+### 5.1 多实例目标解析（`mrsTarget`）
+
+目标解析顺序：
+
+1. 若调用 `ide-get-task-status` 且未传 `mrsTarget`：先查本地任务表，再查本进程记录的 `taskId → 端口` 映射；命中即路由。
+2. 显式 `mrsTarget`：
+   - 直接匹配 `instanceId`（`mrs-<port>`）、端口、SSE URL、唯一窗口标题；
+   - 再匹配 `mappings` 中的唯一工程名、工程目录、`.wvproj`（含目录内文件路径的最长前缀）；
+   - 再匹配各实例的 `activeProjectPath` / `bindDir` 前缀；
+   - 未命中则刷新一次发现后重试；仍失败时，如果路径属于 `unmappedProjects` 则提示“未打开”，否则报未知目标并列出实例与映射；
+   - 匹配多个实例时报歧义；不做任意选择。
+3. 未传 `mrsTarget`：
+   - 仅一个实例：使用该实例（兼容 v0.1.x 单窗口行为）；
+   - 多个实例：从 `projectPath`、`filePath` 等字符串参数中提取路径，按最长工程目录匹配；`projectName` 参数按工程名匹配；推断失败/歧义时报错要求传 `mrsTarget`。
+
+`mrsTarget` 只是桥接器侧的选择参数，不会出现在转发给 MRS 的 `arguments` 中。
+
+### 5.2 并发请求与任务路由
+
+- `serve()` 为每个带 `id` 的客户端请求启动独立守护线程（信号量上限 32）；`_send()` 使用输出锁保护 stdout。因此不同 MRS 实例的请求可并行处理并乱序返回，DSH 按 JSON-RPC id 关联。
+- 每个端口有独立操作锁；同一实例即使收到多个并发请求也会串行执行。发现过程使用临时 SSE 会话，不占用持久会话锁。
+- 转发任何 MRS 工具响应后，桥接器用正则 `task_[A-Za-z0-9_-]+` 提取 task ID 并记录到发起端口（最多 2000 条；超限时清理 12 小时前的条目）。`ide-get-task-status` 未传目标时优先按该映射路由。
+- 任务映射只保存在当前桥接器进程内；重启后丢失，可用显式 `mrsTarget` 继续轮询。
+- 桥接器不实现硬件级同步屏障；多板同步由调用方对每个 `mrsTarget` 发同一工具并核对结果完成。
+
+### 5.3 已弃用（DEPRECATED）的本地 make 兼容工具
 
 `mrs-silent-build` 已弃用，仅为向后兼容旧调用保留；不应再被加载或使用。其旧实现仍然存在（参数：可选 `projectPath`、可选 `clean`）：
 
@@ -99,7 +144,7 @@ MRS 的 IDE MCP 端口不是固定的。测试中曾观察到：
 
 该工具不调用 MRS 的构建命令，也不使用 MRS 的构建编排；它不是默认编译方式，已标记为 DEPRECATED，调用会返回弃用警告。
 
-### 5.2 MRS 构建进度窗口机制（代码与实测）
+### 5.4 MRS 构建进度窗口机制（代码与实测）
 
 为了在不替换 MRS 构建流程的前提下避免构建窗口抢前台，检查了 MRS 扩展（`extensions/mrs-team.mrs-vscode/out/extension.js`）与 workbench（`out/vs/workbench/workbench.desktop.main.js`）：
 
@@ -123,13 +168,19 @@ MRS 的 IDE MCP 端口不是固定的。测试中曾观察到：
 
 - `MRS_PYTHON` 环境变量，或 MRS 3 默认 Python 路径；
 - `MRS_BRIDGE` 环境变量，或扫描 `DSH_HOME` / `%USERPROFILE%\.dsh` 下各 profile 的 `node_modules/dsh-mrs-ide/bridge/mrs_sse_bridge.py`；
+- `MRS_IDE_MCP_PORTS`（逗号分隔端口列表，可选）、`MRS_IDE_MCP_PORT`（旧单端口限制，可选）与 `MRS_OPENCODE_CONFIG_DIR`（可选状态/绑定目录覆盖）透传给桥接器；
 - `MRS_ROOT` 透传给桥接器（仅已弃用的 `mrs-silent-build` 兼容工具使用）。
 
 这些行为在 DSH 0.3.0-rc.2 上验证过。MRS 的 SSE 协议本身为未公开接口，若未来 MRS 修改传输协议或路径，桥接器需要同步更新。
 
 ## 7. 参考的实测覆盖
 
-- MCP `initialize` + `tools/list`：MRS 87 个工具；桥接器暴露 88 个工具（含已弃用的 `mrs-silent-build`）。
+- MCP `initialize` + `tools/list`：MRS 87 个工具；桥接器暴露 89 个工具（含 `mrs-discover` 与已弃用的 `mrs-silent-build`），MRS 工具 schema 均含可选 `mrsTarget`。
+- 多实例发现与映射（v0.2.0）：
+  - 真实单窗口：`mrs-discover` 找到 `mrs-52053`（PID 33196 / 窗口 PID 30004，`CH587W - MounRiver Studio`），活动工程 `C:\GitProject\CH32TidyComponent\Center`，映射 `CH587W.wvproj` ↔ `mrs-52053` ↔ `http://127.0.0.1:52053/sse`；`unmappedProjects` 找到 CH592F。
+  - 两个模拟 MRS SSE 实例：验证发现、映射、目标形式（instanceId/端口/工程名/目录/`.wvproj`/SSE URL）、无目标歧义报错、未知目标/未打开工程报错、`projectPath`/`filePath` 推断、taskId 自动路由、不同实例并发（0.6s 调用重叠完成）。
+  - 模拟解决方案窗口：一个实例映射两个工程（`PROJ1`/`PROJ2`）到同一 SSE 端点，非活动工程名/`.wvproj` 可路由到该实例。
+  - 真实多 MRS 窗口与多板 WCH-Link 同步调试未在测试环境中执行（当时只有单个 MRS 窗口、无 WCH-Link）。
 - 只读调用：`ide-get-root-type`、`ide-get-projectToOperate`、`ide-get-installed-toolchain`、`ide-check-link-status`、多个工程属性查询和 `ide-get-template-structure`。
 - 写操作：`ide-edit` 修改工程内 `Main.c` 注释后 `ide-build-project` 编译成功（随后移除了测试注释）。
 - 原 MRS 构建防弹窗：设置 `mrsplugin.build.progressbarType = "Notification"` 后，在 CH587W 活动工程执行原 MRS 增量构建成功（`make -j16 all`，2.274s）；100ms 窗口监控未发现新窗口或前台切换。
