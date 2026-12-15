@@ -1,6 +1,6 @@
 # 验证记录
 
-验证日期：2026-12-14（v0.1.0）；2026-12-15（v0.1.1 静默构建、v0.1.2 原 MRS 构建与构建窗口调查）
+验证日期：2026-12-14（v0.1.0）；2026-12-15（v0.1.1 静默构建、v0.1.2 原 MRS 构建与构建窗口调查、v0.1.3 弃用 mrs-silent-build）
 
 环境：Windows；MounRiver Studio 3（安装版本 3.0.0；当前工程 `obj/makefile` 头部为 `MRS Version: 3.1.0`）；DeepSeek Harness `0.3.0-rc.2`；CH592F 测试工程；CH587W 活动工程。
 
@@ -67,7 +67,7 @@
 
 验证后已卸载临时 bundle 并清理测试文件。生产版 `SKILL.md` 的 frontmatter 也已用相同解析逻辑单独验证，能正确解析 `name` 与 `description`。
 
-### 5. 后台静默构建与工具映射（v0.1.1，历史）
+### 5. 后台静默构建与工具映射（v0.1.1，历史；v0.1.3 起弃用）
 
 v0.1.1 曾通过直接启动桥接器（stdio JSON-RPC）在 CH592F 测试工程上验证：
 
@@ -80,7 +80,7 @@ v0.1.1 曾通过直接启动桥接器（stdio JSON-RPC）在 CH592F 测试工程
 | MRS 远程异步任务 `ide-get-project-chipType`（活动工程） | 提交 taskId 并经 `ide-get-task-status` 正确转发；`pending` → `success`，结果 `CH587W` |
 | 活动工程是否被测试改动 | `CH587W.elf` 修改时间前后一致；未执行活动工程构建 |
 
-说明：v0.1.1 曾把 `ide-build-project` / `ide-rebuild-project` 自动改走静默 make；**v0.1.2 已移除该自动映射**，恢复为原 MRS 构建流程，`mrs-silent-build` 仅作为显式可选备用工具。上述结果仅作为历史记录保留；v0.1.2 未重新执行 CH592F 静默构建测试。
+说明：v0.1.1 曾把 `ide-build-project` / `ide-rebuild-project` 自动改走静默 make；**v0.1.2 已移除该自动映射**，恢复为原 MRS 构建流程；**v0.1.3 起 `mrs-silent-build` 标记为 DEPRECATED**，仅保留兼容调用。上述结果仅作为历史记录保留；v0.1.2/v0.1.3 未重新执行 CH592F 静默构建测试。
 
 ### 6. 原 MRS 构建与构建窗口调查（v0.1.2）
 
@@ -95,7 +95,7 @@ v0.1.1 曾通过直接启动桥接器（stdio JSON-RPC）在 CH592F 测试工程
 #### 6.2 受控构建与窗口监控
 
 1. MRS 用户设置原本未设置 `mrsplugin.build.progressbarType`（默认 Progress Window）；已备份原设置并写入 `"mrsplugin.build.progressbarType": "Notification"`。
-2. 桥接器恢复为原 MRS 构建路由（`ide-build-project` 原样转发；`mrs-silent-build` 仅为可选工具）。DSH 原生调用加载 `ide-get-root-type`、`ide-get-projectToOperate`、`ide-build-project`、`ide-get-task-status`。
+2. 桥接器恢复为原 MRS 构建路由（`ide-build-project` 原样转发；`mrs-silent-build` 在 v0.1.2 为可选工具，v0.1.3 起弃用）。DSH 原生调用加载 `ide-get-root-type`、`ide-get-projectToOperate`、`ide-build-project`、`ide-get-task-status`。
 3. 通过 DSH 原生工具触发一次活动工程 CH587W 的原 MRS 增量构建：
    - `ide-get-root-type` → 单工程 CH587W；`ide-get-projectToOperate` → 当前工程路径。
    - `ide-build-project` 返回 MRS 默认提交文本（taskId `task_ide-build-project_1797301594372_7f3a6803`，非“本地静默构建任务”）。
@@ -122,6 +122,19 @@ v0.1.1 曾通过直接启动桥接器（stdio JSON-RPC）在 CH592F 测试工程
 - DSH 原生工具完成上述第 6 节构建与窗口监控；安装态 MCP 服务未使用静默 make 接管。
 - 当前 profile 使用的是本地原型插件（`@local/dsh-mrs-ide`，已同步 v0.1.2 bridge/skill），不是从 GitHub 重新安装的 0.1.2 发布包。
 
+### 8. `mrs-silent-build` 弃用（v0.1.3）
+
+- 桥接器版本：`0.1.3`；`tools/list` 仍暴露 88 个工具（MRS 87 个 + 已弃用的 `mrs-silent-build` 兼容工具）。
+- `mrs-silent-build` 的工具描述以 `DEPRECATED — do not use for normal compilation; retained only for backward compatibility...` 开头；MCP `initialize.instructions` 明确写明 `mrs-silent-build is DEPRECATED... do not use it`。
+- 通过直接启动桥接器（stdio）验证：
+  - `serverInfo: mrs-ide-bridge / 0.1.3`；
+  - `initialize.instructions` 包含弃用说明；
+  - `tools/list` 中 `mrs-silent-build` 的描述带 `DEPRECATED` 前缀；
+  - 用一个无 `obj/makefile` 的临时目录调用 `mrs-silent-build`：返回 `isError: true`，响应文本以 `DEPRECATION WARNING: ...` 开头并提示改用 MRS 构建（未启动任何构建）。
+- 调用成功路径的提交文本、任务日志和桥接器 stderr 也已加入弃用警告；v0.1.3 未为了验证而实际执行该弃用工具的成功构建。
+- 已将 v0.1.3 bridge/skill 同步到当前 profile 的本地原型插件并重载；DSH 的按需工具目录显示 `mrs-silent-build: DEPRECATED — ...`，用户级 skill 已更新为“不要使用 mrs-silent-build”。
+- 原 MRS 构建路由和 `mrsplugin.build.progressbarType = "Notification"` 设置保持不变；v0.1.3 未重新执行构建，沿用 v0.1.2 的构建窗口验证结论。
+
 ## 未验证 / 已知边界
 
 - **未做硬件烧录和调试**：测试时 `ide-check-link-status` 报告未找到 WCH-Link；没有执行下载、擦除、读保护、启动调试等操作。下载/调试仍走 MRS 界面，未做静默化，也未做真实硬件验收。
@@ -133,8 +146,8 @@ v0.1.1 曾通过直接启动桥接器（stdio JSON-RPC）在 CH592F 测试工程
 - **未验证非默认 MRS 安装路径**：默认 MRS Python 路径已测试；可通过 `MRS_PYTHON`/`MRS_ROOT` 覆盖，但未对其它路径做实测。
 - **未验证 Web profile 或自定义 DSH_HOME**：仅在 Desktop profile 上安装验证。
 - **未逐一验证 MRS 的全部 87 个工具**：覆盖了常用只读查询、工程结构/属性、编辑、编译；新建工程、下载、调试、驱动/外部工具、属性写入等未逐一验证。
-- **可选静默构建（v0.1.1 功能）未在 v0.1.2 重新完整验证**：v0.1.2 移除了自动映射，保留 `mrs-silent-build` 可选工具；其构建代码沿用 v0.1.1 已验证实现，但本轮未重新运行 CH592F 静默 clean 构建。
-- **GitHub 发布包 0.1.2 未在当前 profile 重新安装**：安装态验证使用的是同步了同一份 bridge/skill 的本地原型插件；发布包的 `engines.dsh`、自动 skill 注册与可移植路径在 v0.1.0 已用临时副本验证。
+- **已弃用的 `mrs-silent-build` 未在 v0.1.3 执行成功构建路径**：v0.1.1 曾验证其 clean 构建成功；v0.1.3 只验证了 DEPRECATED 元数据、instructions、缺 makefile 时的弃用警告以及安装态工具目录显示，没有为验证而重新执行该工具的成功构建。
+- **GitHub 发布包 0.1.3 未在当前 profile 重新安装**：安装态验证使用的是同步了同一份 bridge/skill 的本地原型插件；发布包的 `engines.dsh`、自动 skill 注册与可移植路径在 v0.1.0 已用临时副本验证。
 - **未验证 MRS 版本兼容范围**：只在 MRS 3.0.0 上测试。MRS 内部协议、进度设置及构建 UI 实现均未公开，升级后可能变化。
 - **未验证 GitHub 直接安装和 DSH CLI 安装命令**：本次只验证了通过 DSH `plugin_manager` 安装本地目录；CLI/UI/GitHub 规格的安装方式取决于用户 DSH 版本。
 - **未验证多客户端同时写入**：并发测试只覆盖独立只读请求；同一工程的并行写操作应避免。

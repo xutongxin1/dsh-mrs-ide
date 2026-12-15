@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3 — 2026-12-15
+
+- Deprecated the bridge-local `mrs-silent-build` tool:
+  - Its MCP tool description now starts with `DEPRECATED — do not use for normal compilation`.
+  - Invoking it returns a deprecation warning in the submission text and task logs, and logs a warning on the bridge stderr.
+  - The tool is retained temporarily for backward compatibility; the default and recommended compilation path is MRS's own `ide-build-project` / `ide-rebuild-project`.
+- Bridge instructions, skill, `AGENTS.md`, README and docs updated to mark `mrs-silent-build` as deprecated instead of an optional fallback.
+- No change to the original-MRS build flow or the `mrsplugin.build.progressbarType = Notification` guidance.
+
 ## 0.1.2 — 2026-12-15
 
 Restored the original MRS build flow as the default and identified the source of foreground build windows.

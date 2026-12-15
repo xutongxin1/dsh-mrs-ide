@@ -42,7 +42,7 @@ foreach ($port in $candidates) {
 }
 ```
 
-正常应输出一个端口，例如 `MRS IDE MCP port: 53492 (tools=87)`（这是 MRS 自身工具数；桥接器还会额外暴露 `mrs-silent-build`）。MRS 扩展宿主还可能监听模型鉴权端口；不要只看“有人在监听”，要通过 `/health` 判断。
+正常应输出一个端口，例如 `MRS IDE MCP port: 53492 (tools=87)`（这是 MRS 自身工具数；桥接器还会保留已弃用的 `mrs-silent-build` 兼容工具）。MRS 扩展宿主还可能监听模型鉴权端口；不要只看“有人在监听”，要通过 `/health` 判断。
 
 如果找到了端口但插件连不上：
 
@@ -98,7 +98,7 @@ multiple MRS IDE MCP endpoints are running ([...]); set MRS_IDE_MCP_PORT to choo
 
 ### 4.2 任务提交后一直没有终态
 
-- MRS 内部任务保持 ≥10 秒间隔；只有显式使用可选 `mrs-silent-build` 时，其本地任务（提交文本写“本地静默构建任务”）才可 2-3 秒一次。
+- MRS 内部任务保持 ≥10 秒间隔。`mrs-silent-build` 已弃用，不应调用；如果旧会话误调用它，其本地任务会带 DEPRECATED 警告，请改用 MRS 构建。
 - 设置合理超时；先查询 `ide-get-task-status`；不要自动重复提交有副作用的调用。
 - 若 MRS 被关闭/重载，旧 taskId 可能不再有效；确认任务是否实际完成，再决定是否重新执行。
 
@@ -116,13 +116,13 @@ MRS 工具返回 `任务已提交 (ID: ...)` 只表示已入队。必须轮询�
 
 ## 6. MRS 窗口不能被切到前台
 
-本插件和桥接器不会激活焦点、切换窗口或发送键鼠输入。编译默认使用 MRS 自身构建流程；如果编译时窗口弹到前台，最常见原因是 MRS 默认的独立构建进度窗口。请按第 8 节将 MRS 的 `mrsplugin.build.progressbarType` 改为 `Notification`。不要用静默 make 或窗口自动化来绕开；这些属于用户明确要求时才启用的备用方案。
+本插件和桥接器不会激活焦点、切换窗口或发送键鼠输入。编译默认使用 MRS 自身构建流程；如果编译时窗口弹到前台，最常见原因是 MRS 默认的独立构建进度窗口。请按第 8 节将 MRS 的 `mrsplugin.build.progressbarType` 改为 `Notification`。不要用已弃用的 `mrs-silent-build` 或窗口自动化来绕开。
 
 ## 7. 同时使用 MRS 内置 Agent
 
 同一 MRS 工程/窗口如果同时被 MRS 内置 Agent 和 DSH 操作，可能发生编辑、编译、调试状态冲突。建议一次只让一个 Agent 操作同一工程；或至少在写操作前确认另一方空闲。
 
-## 8. 编译时窗口跳到前台 / 可选静默构建
+## 8. 编译时窗口跳到前台 / 已弃用工具
 
 ### 8.1 编译时 MRS 窗口或进度窗口跳到前台（先改这个设置）
 
@@ -146,20 +146,17 @@ MRS 工具返回 `任务已提交 (ID: ...)` 只表示已入队。必须轮询�
 1. 确认没有调用 `ide-build-all`（它仍走 MRS 构建界面）。
 2. 检查是否有 MRS 内置 Agent、其它 AI 会话、用户手动操作或外部脚本在同时编译/操作 MRS。
 3. 记录弹出窗口的标题、所属进程和出现时机；不同窗口来源不同（MRS 主窗口、进度窗口、控制台窗口等），不要直接猜测。
-4. 若需要严格无窗口，可在用户明确同意后使用可选 `mrs-silent-build`（见 8.4）；不要未经同意切换构建方式。
+4. 不要改用已弃用的 `mrs-silent-build` 或窗口自动化来绕过；先确认窗口来源并修复对应设置/操作。
 
 ### 8.3 下载/调试仍可能显示 MRS 界面
 
 下载/烧录和调试没有做静默化，仍由 MRS 的下载流程/调试会话执行，可能显示或激活 MRS 窗口；`Notification` 设置只覆盖构建进度窗口。相关操作必须先获得用户授权并检查 WCH-Link。
 
-### 8.4 可选 `mrs-silent-build` 的常见错误
+### 8.4 已弃用的 `mrs-silent-build`
 
-- **报错 `obj/makefile not found`**：该备用工具不会凭空生成 makefile。请先用 MRS 正常构建一次生成/刷新 makefile；不要手工伪造或改写 makefile。
-- **缺少 `cmp`/`tr`/`sort`/`mv` 或 "Git usr/bin not found"**：MRS makefile 需要 Git for Windows 的 `usr\bin`。安装 Git for Windows，或确保 `git.exe` 对应路径可被桥接器探测到。
-- **找不到 MRS 或工具链**：桥接器优先从正在运行的 `MounRiver Studio 3.exe` 路径推导，其次回退 `C:\MounRiver\MounRiver_Studio3`；非默认路径可设置 `MRS_ROOT`（参考 [INSTALL.md](INSTALL.md) 第 4 节）后重载插件。工具链按 makefile 中的 `*-gcc` 前缀在 MRS `Toolchain` 目录定位。
-- **警告 `.cproject is newer than obj/makefile`**：构建配置在生成 makefile 后变化；桥接器仍会用旧 makefile。请让 MRS 重新生成构建文件后再使用备用工具。
-- **"A silent build is already running"**：备用工具一次只允许一个构建；等当前任务终态后再试。
-- **日志被截断**：本地任务日志只保留最后约 12000 字符；更早的错误请查看构建输出或缩小范围重试。
+- `mrs-silent-build` 已在 v0.1.3 中标记为 **DEPRECATED**，仅为向后兼容旧调用保留；**不要在新任务中加载或使用它**。
+- 工具描述以 `DEPRECATED —` 开头；调用时提交文本、任务日志和桥接器日志都会给出弃用警告。
+- 编译应使用 MRS 自身的 `ide-build-project` / `ide-rebuild-project`。如旧的静默 make 调用报错（makefile/Git 工具/工具链等），不建议继续修复该备用路径；如用户明确要求彻底移除该工具，请由维护者处理。
 
 ## 9. 其它
 

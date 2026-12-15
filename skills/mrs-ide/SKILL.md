@@ -19,7 +19,7 @@ description: "Control the open MounRiver Studio 3 (MRS) project through DSH's mr
 ```
 
 - 加载后按 `mcp__mrs_ide__<原始工具名>` 调用。下面提到工具时使用原始名。
-- `mrs-silent-build` 是桥接器提供的**可选**本地 make 备用工具，默认不用于编译；仅在用户明确要求绕过 MRS 构建或排查 makefile 构建问题时才考虑使用。
+- `mrs-silent-build` 已标记为**弃用（DEPRECATED）**，仅为向后兼容保留；**不要使用**。本地 make 构建不再作为工作流的一部分，编译一律使用 `ide-build-project` / `ide-rebuild-project`。
 - 如果桥接器报告找不到 MRS、端口不唯一或连接失败，先停下来告诉用户检查 MRS 是否运行、端口是否变化；不要自行切换工程或改用窗口自动化。
 
 ## 工程确认（每个工程任务开始前）
@@ -38,7 +38,7 @@ description: "Control the open MounRiver Studio 3 (MRS) project through DSH's mr
   `任务已提交 (ID: task_ide-get-project-chipType_...)。请使用 get-task-status 查询进度...`
 - 提交成功 ≠ 完成。必须用 `ide-get-task-status` 轮询同一 taskId，直到状态为 `success` 或 `failed`。
 - **MRS 内部任务**（包括默认的 `ide-build-project` / `ide-rebuild-project`）：轮询间隔**不少于 10 秒**。
-- 只有在用户明确要求使用 `mrs-silent-build` 时，其本地任务可按提交文本提示每 2-3 秒轮询。
+- `mrs-silent-build` 已弃用，不应调用；如果旧会话/脚本误调用它，按返回的弃用警告提醒用户并改用 MRS 构建。
 - 返回 `waiting_user` 时立即停止轮询，告诉用户需要在 MRS 界面确认/保存；不要反复轮询，也不要改用其他工具绕过。
 - 失败时报告真实错误。不要将失败或未确认的状态说成成功。
 - 超时或连接断开时，不要自动重放可能有副作用的工具调用；先查询任务状态或询问用户。
@@ -58,11 +58,9 @@ description: "Control the open MounRiver Studio 3 (MRS) project through DSH's mr
 - **避免编译窗口跳到前台（重要）**：
   - MRS 的构建进度默认使用独立窗口（`mrsplugin.build.progressbarType = "Progress Window"`，MRS 内部对应 `MRSModalProgressbar` / `createProgressWindow`）。
   - 将 MRS 用户设置 `mrsplugin.build.progressbarType` 改为 `"Notification"` 后，构建进度显示为 MRS 内的通知，不再创建独立进度窗口，也不会抢前台。MRS 界面路径：设置 → Build → ProgressBar Type → Notification；也可以修改 MRS 用户 `settings.json`。
-  - 桥接器不会自动修改用户的 MRS 设置。如果用户反馈编译时窗口跳到前台，先提示用户把该设置改为 `Notification`；不要未经用户同意改用 `mrs-silent-build` 或切换构建方式。
+  - 桥接器不会自动修改用户的 MRS 设置。如果用户反馈编译时窗口跳到前台，先提示用户把该设置改为 `Notification`；不要改用已弃用的 `mrs-silent-build` 或切换构建方式。
   - 该设置只解决 MRS 独立进度窗口问题；`ide-build-all`、下载、调试等仍可能使用 MRS 界面/窗口，需按对应规则处理。
-- 可选本地静默构建（仅在用户明确要求时使用 `mrs-silent-build`）：
-  - 它读取工程现有的 `obj/makefile`，调用 MRS 自带 make 和编译器，在隐藏的本地进程中编译，不经过 MRS 构建界面；参数为可选 `projectPath`、`clean`。这不是默认编译方式，可能绕过 MRS 的构建编排；除非用户要求，否则不要使用。
-  - 需要预先由 MRS 生成 `obj/makefile`，以及 MRS 的 make/工具链和 Git for Windows 的 `usr\bin`（cmp/tr/sort/mv）。缺失时它会报错，不会回退到 MRS。
+- **已弃用工具**：`mrs-silent-build` 只为兼容旧调用保留，工具描述和调用结果都会带 DEPRECATED 警告；不要加载或使用它。若用户要求彻底移除，请由维护者处理。
 - 只编译当前任务要求的工程；不要无故编译无关工程。
 
 ## 下载和调试（高风险，需明确授权）
@@ -70,7 +68,7 @@ description: "Control the open MounRiver Studio 3 (MRS) project through DSH's mr
 - 只有用户明确要求时才烧录、擦除、读保护、启动或停止调试；这些操作会改变硬件/调试状态。
 - 烧录/调试前先调用 `ide-check-link-status`；没有 WCH-Link 时报告并停止。必要时先用 `ide-check-mcu-type-match` 核对芯片型号。
 - 启动调试前可调用 `ide-check-before-debug`；调试操作必须遵循 MRS 工具的前置条件。
-- 下载/调试仍由 MRS 的下载流程/调试会话执行，会使用或显示 MRS 界面，不属于上面的静默构建路径；不能保证无窗口。
+- 下载/调试仍由 MRS 的下载流程/调试会话执行，会使用或显示 MRS 界面，不能保证无窗口。
 - 不要在用户未要求时调用 `ide-open-view`、`ide-open-project`、`ide-open-solution`、`ide-open-propertyPositon` 这类改变 MRS 界面/状态的工具；更不得激活窗口。
 - 需要用户在 MRS 界面操作时，明确告诉用户操作内容并等待确认，不要模拟点击。
 

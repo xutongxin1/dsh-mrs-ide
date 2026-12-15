@@ -6,9 +6,9 @@
 
 安装并启用插件后：
 
-- DSH 中出现 MCP 服务 `mrs_ide`，它包装了当前打开的 MRS 3 工程的 `mrs-ide-tools`，并额外提供一个可选的本地 make 备用工具 `mrs-silent-build`。
+- DSH 中出现 MCP 服务 `mrs_ide`，它包装了当前打开的 MRS 3 工程的 `mrs-ide-tools`；另保留一个已弃用（DEPRECATED）的本地 make 兼容工具 `mrs-silent-build`（仅为向后兼容，不要使用）。
 - 原始工具名如 `ide-get-root-type` 在 DSH 中变成 `mcp__mrs_ide__ide-get-root-type`。
-- 因为工具数量较多（实测 MRS 87 个 + 桥接器可选工具 1 个，共 88 个），插件使用按需加载（`toolLoading: on-demand`）。调用任何工具前，先通过 `mcp__mrs_ide__load_tools` 加载本次需要的工具：
+- 因为工具数量较多（实测 MRS 87 个 + 桥接器保留的已弃用兼容工具 1 个，共 88 个），插件使用按需加载（`toolLoading: on-demand`）。调用任何工具前，先通过 `mcp__mrs_ide__load_tools` 加载本次需要的工具，不要加载 `mrs-silent-build`：
 
   ```json
   {"tools": ["ide-get-root-type", "ide-get-projectToOperate", "ide-build-project", "ide-get-task-status"]}
@@ -51,13 +51,13 @@ MRS 中许多工程操作是异步的。典型返回：
    - `failed`（或类似失败状态）：报告真实错误，停止后续依赖步骤。
    - `waiting_user`：立即停止轮询，告诉用户需在 MRS 界面完成确认（例如保存/覆盖确认），等待用户反馈。
    - 其它中间状态：继续按至少 10 秒间隔轮询，设置合理超时。
-4. 仅当用户明确要求使用可选的 `mrs-silent-build` 时，其本地构建任务可按提交文本提示每 2-3 秒轮询；同时请保留 10 秒左右的超时/等待余量。
-5. 提交成功不等于完成。**未轮询到终态前不要向用户宣称操作完成。**
-6. 对可能有副作用的操作（编辑、编译、下载、调试等），超时或连接中断时不要自动重发；先查任务状态或询问用户。
+4. 提交成功不等于完成。**未轮询到终态前不要向用户宣称操作完成。**
+5. 对可能有副作用的操作（编辑、编译、下载、调试等），超时或连接中断时不要自动重发；先查任务状态或询问用户。
+6. `mrs-silent-build` 已弃用，不要调用；如果旧会话误调用，按返回的 DEPRECATED 警告提醒用户并改用 MRS 构建。
 
 ## 4. 常用工具
 
-下表为常见工具；实际 schema、描述和完整工具列表以 DSH 加载后的 `mcp__mrs_ide__load_tools` 及工具定义为准（MRS 87 个工具 + 可选 `mrs-silent-build`）。描述中含“耗时操作，返回 taskId，需轮询状态”的均为异步工具。
+下表为常见工具；实际 schema、描述和完整工具列表以 DSH 加载后的 `mcp__mrs_ide__load_tools` 及工具定义为准（MRS 87 个工具 + 已弃用的 `mrs-silent-build` 兼容工具）。描述中含“耗时操作，返回 taskId，需轮询状态”的均为异步工具。
 
 | 原始工具名 | 用途 | 备注 |
 |---|---|---|
@@ -78,13 +78,13 @@ MRS 中许多工程操作是异步的。典型返回：
 | `ide-build-project` | 当前活动工程增量编译（MRS 原构建流程） | 异步；默认编译方式 |
 | `ide-rebuild-project` | 重新编译工程（MRS 原构建流程） | 异步；清空重编 |
 | `ide-build-all` | 编译解决方案全部工程 | 异步；仅在用户要求编译全部时使用 |
-| `mrs-silent-build` | 可选本地 make 备用构建（桥接器提供） | 异步；默认不使用；仅在用户明确要求时使用；参数 `projectPath`（可选）、`clean`（默认 false） |
+| `mrs-silent-build` | **已弃用（DEPRECATED）** 的本地 make 兼容工具 | 不要加载或使用；仅为旧调用保留；工具描述与返回结果均带弃用警告 |
 | `ide-download-project` | 下载/烧录工程固件 | 异步；高风险，需明确授权和 WCH-Link；未静默化 |
 | `ide-check-link-status` | 查询 WCH-Link 连接状态 | 同步；返回失败信息时按失败处理 |
 | `ide-check-mcu-type-match` | 检查 WCH-Link 连接的芯片与工程是否匹配 | 烧录/调试前使用 |
 | `ide-start-debug-project` / `ide-stop-debug-project` | 启动/停止硬件仿真调试 | 异步；高风险，需明确授权；未静默化 |
 | `ide-debug-*` | 单步、暂停、继续、读寄存器/变量/内存/调用栈、断点等 | 需处于调试状态，且遵守工具前置条件 |
-| `ide-get-task-status` | 查询异步任务状态（含可选的本地静默构建任务） | MRS 任务不少于 10 秒；可选本地任务可 2-3 秒 |
+| `ide-get-task-status` | 查询异步任务状态 | MRS 任务不少于 10 秒；已弃用的 `mrs-silent-build` 不应被调用 |
 
 说明：
 
@@ -93,6 +93,7 @@ MRS 中许多工程操作是异步的。典型返回：
 - `.cproject`、`.project` 等工程文件优先使用 MRS 专用工具，不要直接手改。
 - 编译默认走 MRS 自身构建；桥接器不会在用户不知情时把 `ide-build-project` / `ide-rebuild-project` 换成静默 make。
 - 为避免 MRS 默认的独立构建进度窗口（`Progress Window`）跳到前台，请设置 `mrsplugin.build.progressbarType = "Notification"`。
+- `mrs-silent-build` 已弃用，仅为向后兼容保留；不要加载或调用它。如果旧会话仍调用，应告知用户该工具已弃用并改用 MRS 构建。
 - `ide-open-view`、`ide-open-project`、`ide-open-solution`、`ide-open-propertyPositon` 等会改变 MRS 界面/状态；除用户明确要求外不要调用，更不得借助窗口自动化。
 - 配套 skill 要求 `ide-edit` 失败时不要改用普通文件编辑工具绕过（除非用户明确要绕过 MRS 编辑）。
 
@@ -131,8 +132,7 @@ MRS 中许多工程操作是异步的。典型返回：
    {}
    ```
 
-6. 可选备用：仅在用户明确要求“绕过 MRS 构建界面/用本地 make”时，才加载 `mrs-silent-build` 并调用（`{"clean": false}` 或 `{"clean": true}`；非活动工程可传 `projectPath`）。它不是默认编译路径；首次构建没有 `obj/makefile` 时会报错。
-7. 构建失败则停止后续下载/调试，报告错误；不要自动重试可能产生副作用的任务。
+6. 构建失败则停止后续下载/调试，报告错误；不要自动重试可能产生副作用的任务。
 
 > 关于“原 MRS 构建 + Notification”的实测：在 CH587W 工程上，原 MRS 增量构建耗时约 2.27 秒，期间监控未发现新窗口出现，前台窗口保持不变。详见 [VERIFICATION.md](VERIFICATION.md)。
 
@@ -156,8 +156,8 @@ MRS 中许多工程操作是异步的。典型返回：
 
 - **工具调用返回 `isError` 或失败文本**：如实报告；不要将其描述为成功。
 - **`ide-edit` 失败**：停止并按返回原因报告；不要用文件工具绕过（除非用户明确要求）。
-- **编译时 MRS 窗口跳到前台**：先检查 `mrsplugin.build.progressbarType` 是否为 `Notification`；详见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 第 8 节。不要擅自改用 `mrs-silent-build`。
-- **可选 `mrs-silent-build` 报错/缺 makefile/Git 工具**：该工具是备用路径，需要先由 MRS 生成 makefile；详见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 第 8 节。
+- **编译时 MRS 窗口跳到前台**：先检查 `mrsplugin.build.progressbarType` 是否为 `Notification`；详见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 第 8 节。不要改用已弃用的 `mrs-silent-build`。
+- **看到/误调用 `mrs-silent-build`**：该工具已弃用，仅为向后兼容保留；不要使用，改用 `ide-build-project` / `ide-rebuild-project`。
 - **`waiting_user`**：停止轮询，等待用户在 MRS 界面操作。
 - **找不到 WCH-Link**：属于硬件/驱动/连接问题；不要尝试软件替代方案进行烧录或调试。
 - **任务状态不明确/超时**：先查状态或询问用户，不重复提交有副作用的操作。
