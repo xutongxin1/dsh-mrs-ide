@@ -49,6 +49,7 @@ MRS 的 IDE MCP 端口不是固定的。测试中曾观察到：
 - `%USERPROFILE%\.config\opencode\mcp-bind\*.json` 可能保留旧端口；
 - MRS 扩展宿主还会监听模型鉴权端口（例如 `53493`），不能误当作 MCP 端口。
 - 多个 MRS 窗口各自有扩展宿主进程和独立 MCP 端口；一个窗口的扩展宿主 PID 可通过父进程链映射到该窗口的主进程/窗口标题（尽力而为）。
+- 实测（MRS 3.0.0，两个 CH592F 窗口）：多个窗口可以共享**同一个 MRS 主进程**（同一 `windowPid`）和同一个 `MainWindowTitle`；扩展宿主进程与 SSE 端口各自独立（例如 PID 34936/端口 56749 与 PID 21592/端口 56790）。此时窗口标题/PID 不能区分两个实例，映射与路由依赖 SSE 端点、扩展宿主/端口和活动工程查询结果。
 - `mcp-bind` 文件记录 `dir`/`port`/`pid`，旧条目可能残留；只有通过 `/health` 校验且属于活动实例的端口才会被采用。
 
 桥接器的发现流程（v0.2.0）：
@@ -180,7 +181,8 @@ MRS 的 IDE MCP 端口不是固定的。测试中曾观察到：
   - 真实单窗口：`mrs-discover` 找到 `mrs-52053`（PID 33196 / 窗口 PID 30004，`CH587W - MounRiver Studio`），活动工程 `C:\GitProject\CH32TidyComponent\Center`，映射 `CH587W.wvproj` ↔ `mrs-52053` ↔ `http://127.0.0.1:52053/sse`；`unmappedProjects` 找到 CH592F。
   - 两个模拟 MRS SSE 实例：验证发现、映射、目标形式（instanceId/端口/工程名/目录/`.wvproj`/SSE URL）、无目标歧义报错、未知目标/未打开工程报错、`projectPath`/`filePath` 推断、taskId 自动路由、不同实例并发（0.6s 调用重叠完成）。
   - 模拟解决方案窗口：一个实例映射两个工程（`PROJ1`/`PROJ2`）到同一 SSE 端点，非活动工程名/`.wvproj` 可路由到该实例。
-  - 真实多 MRS 窗口与多板 WCH-Link 同步调试未在测试环境中执行（当时只有单个 MRS 窗口、无 WCH-Link）。
+- 真实双 MRS 窗口（v0.2.0 后续验证）：两个 CH592F 复制工程 `CH592F1`/`CH592F2` 分别在独立 MRS 窗口打开，SSE 端口 `56749`/`56790`；`mrs-discover` 得到两条活动工程映射；按 `instanceId`/`.wvproj` 路径路由成功，按重名工程 `CH592F` 被正确报歧义；两窗口共享主进程 PID 与窗口标题。详见 [VERIFICATION.md](VERIFICATION.md) 第 9.4 节。
+- 真实多板 WCH-Link 同步调试未在测试环境中执行（无 WCH-Link/多板硬件）。
 - 只读调用：`ide-get-root-type`、`ide-get-projectToOperate`、`ide-get-installed-toolchain`、`ide-check-link-status`、多个工程属性查询和 `ide-get-template-structure`。
 - 写操作：`ide-edit` 修改工程内 `Main.c` 注释后 `ide-build-project` 编译成功（随后移除了测试注释）。
 - 原 MRS 构建防弹窗：设置 `mrsplugin.build.progressbarType = "Notification"` 后，在 CH587W 活动工程执行原 MRS 增量构建成功（`make -j16 all`，2.274s）；100ms 窗口监控未发现新窗口或前台切换。

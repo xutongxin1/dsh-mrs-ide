@@ -149,6 +149,7 @@ If the MCP server is disconnected: check that at least one MRS instance is runni
 
 - Every MRS tool schema includes an optional `mrsTarget` string property. It is consumed by the bridge and is **not** forwarded to MRS.
 - Accepted `mrsTarget` values (from `mrs-discover`): `instanceId` (recommended, e.g. `mrs-52053`), SSE port, endpoint URL, project directory, `.wvproj` path, unique project name, or unique window title. A file path inside a project is also matched by longest project-dir prefix.
+- Real multi-window MRS can share one main process and one window title, and copied projects can share the same `.project` name (observed: two `CH592F` copies in `CH592F1`/`CH592F2`, both titled `CH592F - MounRiver Studio`). In such cases match by `instanceId`, `mrs-*` port, `projectDir`, or `.wvproj` path; project name/window title matching correctly reports ambiguity instead of guessing.
 - With multiple live instances:
   - **Pass `mrsTarget` explicitly on every MRS call**, especially build, download, debug, and debug-control tools that have no path arguments.
   - The bridge can infer a target from `projectPath`/`filePath`-like arguments (longest matching project dir) and from recorded task IDs, but do not rely on inference for multi-board operations.
@@ -219,6 +220,7 @@ Rules:
 - Mapping is built from: live MRS SSE endpoints (process listeners/state/bind files + `/health`), each window's active project (`ide-get-root-type` + `ide-get-projectToOperate`), `.mrs-workspace`/workspaceStorage data, and `.wvproj` scanning.
 - For strict 1:1 project ↔ instance ↔ SSE mapping, ask the user to open each target project in its own MRS window. A solution window maps multiple projects to one SSE endpoint.
 - Window titles/PIDs are best-effort process metadata; mapping and routing rely on the live SSE endpoint and active-project query, not the window title.
+- Multiple MRS windows may be hosted by a single MRS main process (same `windowPid`, same `MainWindowTitle`) with separate extension hosts/SSE ports. Do not rely on `windowPid`/`windowTitle` to distinguish windows; use `instanceId`/port/active project path. Duplicate `.project` names across copied projects are possible; use the project directory or `.wvproj` path.
 - If the mapping is wrong, ambiguous, or a project is unopened, do not guess. Ask the user to adjust MRS windows, then call `mrs-discover` again. See [docs/MULTI_MRS.md](docs/MULTI_MRS.md) and [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 - Optional fallback for nonstandard setups: set `MRS_IDE_MCP_PORTS` to a comma-separated list of MRS IDE MCP SSE ports to restrict discovery to those ports.
 

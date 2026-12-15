@@ -48,7 +48,7 @@ description: "Control one or more MounRiver Studio 3 (MRS) instances through DSH
 
 规则：
 
-1. **先发现，后操作**：多实例时每次 MRS 工具调用都要带 `mrsTarget`。推荐用 `instanceId`（如 `mrs-52053`）或 `projectDir`/`.wvproj` 路径；也接受端口、SSE URL、唯一工程名。不要凭猜测选择窗口。
+1. **先发现，后操作**：多实例时每次 MRS 工具调用都要带 `mrsTarget`。推荐用 `instanceId`（如 `mrs-52053`）或 `projectDir`/`.wvproj` 路径；也接受端口、SSE URL、唯一工程名。不要凭猜测选择窗口。**复制工程可能同名**（如 `CH592F1`/`CH592F2` 两个工程的 `.project` 都叫 `CH592F`），多个 MRS 窗口也可能共享同一主进程与相同窗口标题；此时必须用 `instanceId`、端口或工程目录/`.wvproj` 完整路径区分，不要用工程名或窗口标题。
 2. 桥接器会从 `projectPath`/`filePath` 等路径参数以及已记录的任务 ID 推断目标；但**不要依赖推断**：多实例任务请显式传 `mrsTarget`，尤其是编译、下载、调试及其控制工具（这些工具通常没有路径参数）。
 3. 对应用户目标时，把用户说的芯片/板子/工程名与 `mappings` 对应起来。若 `mappings` 中找不到目标，检查 `unmappedProjects`：在磁盘上找到但未打开的工程无法直接操作，应告知用户“请在 MRS 中新建/打开该工程的窗口”，然后重新 `mrs-discover`。不要擅自用 `ide-open-project` 改变 MRS 状态，除非用户明确要求。
 4. 若 `warnings` 出现多实例争用同一工程、映射歧义，或 `mrsTarget` 匹配多个实例，**停止并询问用户**，不要随机选一个。

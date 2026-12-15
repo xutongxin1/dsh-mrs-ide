@@ -139,6 +139,7 @@ Agent 会使用 `mrs-ide` skill 的流程：多实例任务先调用 `mrs-discov
 
 - 工程任务开始前先确认目标：单实例可用 `ide-get-root-type` → `ide-get-projectToOperate`；多实例先用 `mrs-discover`，再对每个目标带 `mrsTarget` 操作。多实例时不要依赖“当前活动窗口”。
 - `mrs-discover` 会返回 `instances`、`mappings`（工程 ↔ 实例 ↔ SSE）、`unmappedProjects`（磁盘上找到但未在 MRS 打开的 `.wvproj`）和 `warnings`；可用 `roots` 额外扫描工程父目录。
+- 复制出来的工程可能 `.project` 同名、多个 MRS 窗口标题也可能相同（实测两个 CH592F 窗口共享同一 MRS 主进程和标题）；多窗口操作用 `instanceId`（如 `mrs-56749`）或工程目录/`.wvproj` 路径区分。若用工程名/窗口标题匹配到多个实例，桥接器会报歧义并列出映射，不会随机选择。
 - 映射只代表工程/窗口/SSE；**不代表 WCH-Link/板子归属**。多板烧录/调试前必须逐目标检查链路并让用户确认探针连接。
 - 多数工程类工具只返回一段包含 `taskId` 的文本；必须用 `ide-get-task-status` 轮询到 `success` / `failed`，MRS 任务间隔不少于 10 秒（提交文本会说明）。
 - 返回 `waiting_user` 时立即停止轮询，告诉用户在 MRS 界面完成确认。
@@ -188,7 +189,7 @@ Agent 会使用 `mrs-ide` skill 的流程：多实例任务先调用 `mrs-discov
 - `mrs-silent-build` 已弃用，仅为兼容旧调用保留；它使用工程现有的 `obj/makefile`，可能绕过 MRS 的构建编排，若 `.cproject` 比 makefile 新会警告 makefile 可能过期。不要在新任务中使用。
 - 烧录、擦除、读保护、调试等会改变硬件状态的操作必须由用户明确要求；不要自动化执行。
 - 不要同时让 DSH 与 MRS 内置 Agent 操作同一工程/调试会话；可能发生状态竞争。
-- 当前版本已用 CH592F 工程验证只读查询、`ide-edit`、MRS 构建；在 CH587W 工程验证了“原 MRS 构建 + Notification 设置”不抢前台。v0.2.0 已验证单 MRS 窗口的 `mrs-discover`/`.wvproj` 映射/`mrsTarget` 路由，以及两个模拟 MRS SSE 实例的发现、映射、任务路由和并发调用。**真实双 MRS 窗口 + 多板 WCH-Link 同步调试尚未在本次验证中执行**；下载/调试需要 WCH-Link，未在本次验证中执行。已弃用的 `mrs-silent-build` 曾在 v0.1.1/v0.1.2 中验证，现已不推荐使用。
+- 当前版本已用 CH592F 工程验证只读查询、`ide-edit`、MRS 构建；在 CH587W 工程验证了“原 MRS 构建 + Notification 设置”不抢前台。v0.2.0 已验证单 MRS 窗口、两个模拟 MRS SSE 实例，以及**真实双 MRS 窗口**（`CH592F1`/`CH592F2`，`mrs-56749`/`mrs-56790`）的发现、`.wvproj` 映射、`mrsTarget` 路由、并发请求与重名歧义保护。**真实双窗口 + 多板 WCH-Link 同步调试尚未在本次验证中执行**（当前无 WCH-Link/多板硬件）；下载/调试需要 WCH-Link，未在本次验证中执行。已弃用的 `mrs-silent-build` 曾在 v0.1.1/v0.1.2 中验证，现已不推荐使用。
 - 本插件不会自动重启 MRS、切换 MRS 当前工程或把 MRS 窗口带到前台。
 
 ## 目录
@@ -232,7 +233,7 @@ dsh-mrs-ide/
 
 - 插件版本：`0.2.0`
 - 已验证 DSH：`0.3.0-rc.2`
-- 已验证 MRS：3.0.0（CH592F、CH587W 工程；v0.2.0 真实多窗口/多板调试待用户环境验证）
+- 已验证 MRS：3.0.0（CH592F、CH587W 工程；v0.2.0 已实测真实双窗口 CH592F1/CH592F2 映射与路由；真实多板 WCH-Link 调试待验证）
 - 验证日期：2026-12-15
 - 详细记录见 [docs/VERIFICATION.md](docs/VERIFICATION.md)。
 

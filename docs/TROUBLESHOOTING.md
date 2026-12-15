@@ -102,7 +102,7 @@ MRS 的 `mrs-ide-tools` 是未公开接口。如果 MRS 升级后端口发现或
 ### 3.4 `mrsTarget` 报 unknown / ambiguous / not open
 
 - **Unknown**：使用最新 `mrs-discover` 的 `instanceId`、端口、工程目录或 `.wvproj` 路径；MRS 重启/窗口重载后端口和 `instanceId` 可能变化。
-- **Ambiguous**：多个实例/工程匹配同一选择器（例如同名工程、解决方案里多工程）。改用 `instanceId` 或更精确的 `projectDir`/`.wvproj`；确认目标不明确时询问用户。
+- **Ambiguous**：多个实例/工程匹配同一选择器（例如复制工程导致 `.project` 同名，如两个 `CH592F`；或窗口标题相同；或解决方案里多工程）。改用 `instanceId`、SSE 端口或更精确的 `projectDir`/`.wvproj` 完整路径；确认目标不明确时询问用户。用重名工程名（如 `CH592F`）作为 `mrsTarget` 时桥接器会列出歧义实例及映射，不会随机选一个。
 - **Not open**：找到 `.wvproj` 但不在任何 MRS 窗口；请用户打开相应工程窗口后重新发现。不要调用 `ide-open-project` 擅自改变 MRS 状态。
 - 多实例且不带 `mrsTarget` 的调用会报 “Multiple MRS instances are running”；这是有意的保护。请显式传 `mrsTarget`，不要试图绕过。
 
@@ -112,7 +112,7 @@ MRS 的 `mrs-ide-tools` 是未公开接口。如果 MRS 升级后端口发现或
 
 ### 3.6 窗口标题/PID 不对或缺失
 
-`windowTitle`/`windowPid`/`pid` 只是根据 MRS 进程树尽力推断，可能缺失或与实际窗口不完全一致。路由和映射以 `instanceId`/SSE 端口/活动工程路径为准；不要用窗口标题作为唯一选择依据。需要精确定位时使用 `instanceId` 或工程路径。
+`windowTitle`/`windowPid`/`pid` 只是根据 MRS 进程树尽力推断，可能缺失或与实际窗口不完全一致。实测多个 MRS 窗口可共享同一个主进程（相同 `windowPid`、相同 `MainWindowTitle`），各自扩展宿主/SSE 端口独立。路由和映射以 `instanceId`/SSE 端口/活动工程路径为准；不要用窗口标题/`windowPid` 作为多窗口的唯一区分依据。需要精确定位时使用 `instanceId` 或工程路径。
 
 ### 3.7 端口变化 / 重启 MRS 后
 

@@ -2,7 +2,7 @@
 
 验证日期：2026-12-14（v0.1.0）；2026-12-15（v0.1.1 静默构建、v0.1.2 原 MRS 构建与构建窗口调查、v0.1.3 弃用 mrs-silent-build、v0.2.0 多 MRS 发现/映射与多实例路由）
 
-环境：Windows；MounRiver Studio 3（安装版本 3.0.0；当前工程 `obj/makefile` 头部为 `MRS Version: 3.1.0`）；DeepSeek Harness `0.3.0-rc.2`；CH592F 测试工程；CH587W 活动工程。v0.2.0 多实例验证使用真实单 MRS 窗口 + 两个本地模拟 MRS SSE 实例（未使用真实双窗口/硬件）。
+环境：Windows；MounRiver Studio 3（安装版本 3.0.0；当前工程 `obj/makefile` 头部为 `MRS Version: 3.1.0`）；DeepSeek Harness `0.3.0-rc.2`；CH592F 测试工程；CH587W 活动工程。v0.2.0 多实例验证使用真实单 MRS 窗口、两个本地模拟 MRS SSE 实例，以及后续的真实双 MRS 窗口（`CH592F1` / `CH592F2`；未使用真实多板硬件）。
 
 ## 已验证
 
@@ -177,7 +177,29 @@ v0.1.1 曾通过直接启动桥接器（stdio JSON-RPC）在 CH592F 测试工程
 
 该测试验证了解决方案映射/回退逻辑，但不代表能对同一窗口的两个工程同时独立调试；多板任务仍建议一工程一窗口。
 
-#### 9.4 DSH 安装态同步与原生工具验证（v0.2.0）
+#### 9.4 真实双 MRS 窗口验证（CH592F1 / CH592F2，2026-12-15 18:38–18:41）
+
+在先前的 MRS 窗口已关闭、MRS 未运行时，按用户明确要求打开 `C:\Users\xtx\mounriver-studio-projects` 下的两个工程并连接 SSE。使用 MRS 支持的 CLI 项目打开参数（与 MRS 扩展 `openProjectInAnotherWindow` 相同的 `-m="<绝对 .wvproj 路径>"`）分别启动两个窗口，没有使用键鼠/UI 自动化或焦点切换命令：
+
+- 启动前清除了当前 DSH 子进程环境继承的 `ELECTRON_RUN_AS_NODE=1`（否则 Electron 的 MRS 可执行文件会按 Node 运行并立即退出；这是启动环境的注意点，不是插件行为）。
+- 两个 MRS 窗口均打开成功：`EnumWindows` 可见两个窗口，标题均为 `CH592F - MounRiver Studio`，且都由同一个 MRS 主进程 PID `32452` 拥有；`Get-Process` 的 `MainWindowTitle` 每个主进程只报告一个，因此 `mrs-discover` 对两个实例给出相同的 `windowPid=32452`、`windowTitle=CH592F - MounRiver Studio`（最佳努力元数据）。
+- 两个实例各自有独立扩展宿主与 SSE 端口：
+  - `mrs-56749`：扩展宿主 PID `34936`，SSE `http://127.0.0.1:56749/sse`，`/health` → `transport=sse`、`tools=87`；`mcp-bind` 目录 `C:\Users\xtx\mounriver-studio-projects\CH592F1`；
+  - `mrs-56790`：扩展宿主 PID `21592`，SSE `http://127.0.0.1:56790/sse`，`/health` → `transport=sse`、`tools=87`；`mcp-bind` 目录 `C:\Users\xtx\mounriver-studio-projects\CH592F2`；
+  - `workspaceStorage` 分别为 `CH592F1/.mrs/CH592F-1797331133926.mrs-workspace` 与 `CH592F2/.mrs/CH592F-1797331151332.mrs-workspace`。
+- DSH 原生 `mcp__mrs_ide__mrs-discover` 返回 2 个实例、2 条映射：
+  - `CH592F1` ↔ `mrs-56749` ↔ `http://127.0.0.1:56749/sse`（`activeWvproj=...\CH592F1\CH592F.wvproj`）；
+  - `CH592F2` ↔ `mrs-56790` ↔ `http://127.0.0.1:56790/sse`（`activeWvproj=...\CH592F2\CH592F.wvproj`）；
+  - 两个工程的 `.project` 名称均为 `CH592F`，两个 `.wvproj` 文件名也均为 `CH592F.wvproj`，但 `projectDir`/`wvproj` 完整路径/`instanceId`/SSE 端点各不相同；`unmappedProjects` 中为已关闭的 `CH587W`，`warnings` 为空。
+- 路由验证（DSH 原生工具）：
+  - 并行调用 `ide-get-projectToOperate`，`mrsTarget=mrs-56749` 返回 `CH592F1` 路径，`mrsTarget=mrs-56790` 返回 `CH592F2` 路径；两个实例的持久 SSE 会话均建立成功。
+  - 用 `.wvproj` 完整路径 `...\CH592F2\CH592F.wvproj` 作为 `mrsTarget`，路由到 `CH592F2` 并返回正确路径。
+  - 用工程名 `CH592F` 作为 `mrsTarget` 时，桥接器正确拒绝并报歧义：`mrsTarget 'CH592F' is ambiguous; it matches multiple MRS instances: mrs-56749, mrs-56790`，同时列出两个实例、SSE、活动工程和映射。
+- 本次只做只读工程/实例查询，未编译、下载或启动调试；两个 MRS 窗口保持打开。MRS 用户设置仍为 `mrsplugin.build.progressbarType = "Notification"`。
+
+结论：真实双 MRS 窗口的发现、活动工程映射、SSE 路由、并发请求与重名歧义保护均已实测通过。由于 MRS 多窗口可共享一个主进程且窗口标题相同，且复制工程的 `.project` 名可能重复，多窗口操作应以 `instanceId` 或 `projectDir`/`.wvproj` 路径为准，不能只依赖窗口标题或工程名。
+
+#### 9.5 DSH 安装态同步与原生工具验证（v0.2.0）
 
 - 将 v0.2.0 桥接器同步到当前 profile 的本地原型插件（`@local/dsh-mrs-ide`，`link:` 指向 `mrs-ide-mcp/dsh-bundle`），并同步 `~/.dsh/skills/mrs-ide/SKILL.md`；原型插件 `cordis.patch.yml` 增加 `MRS_IDE_MCP_PORT` / `MRS_IDE_MCP_PORTS` / `MRS_OPENCODE_CONFIG_DIR` 透传。通过禁用/启用 `include:mrs-ide-bridge` 重载 MCP 服务。
 - DSH 重新加载的 MCP instructions 说明：多实例、`mrs-discover`、`mrsTarget`、taskId 自动路由与单实例兼容；按需工具目录出现 `mrs-discover`，`mrs-silent-build` 仍带 DEPRECATED 前缀。
@@ -188,9 +210,8 @@ v0.1.1 曾通过直接启动桥接器（stdio JSON-RPC）在 CH592F 测试工程
 - 只读发现的前台检查：在 DSH 中原生调用 `mrs-discover` 前后各用 `GetForegroundWindow` 采样，前台窗口均为 `DeepSeek Harness`（PID 6940），MRS 窗口未切到前台；`mrs-discover` 不改变活动工程、不执行构建/下载/调试。
 - 当前 profile 仍为本地原型插件同步桥接器/skill，不是从 GitHub 重新安装的 0.2.0 发布包；发布包 `package.json`/`cordis.patch.yml`/`engines.dsh` 的安装路径继续沿用 v0.1.0 的临时副本验证结论。
 
-#### 9.5 尚未在真实多窗口/多板环境验证
+#### 9.6 尚未验证的边界
 
-- 测试时机器上只有一个真实 MRS 窗口（CH587W），没有第二个真实 MRS 工程窗口；因此真实双窗口的进程/窗口映射（`windowTitle`/`windowPid`）、多窗口活动工程探测并发、真实多实例并发调试未实测。模拟双实例覆盖了桥接器的发现、映射、路由、任务与并发逻辑。
 - 没有连接 WCH-Link/多板硬件；真实多芯片/多板子同步调试、逐目标链路检查、探针归属与硬件级同步尚未验证。`mrs-discover`/`mrsTarget` 只能保证工具调用被路由到对应 MRS 实例，不能保证物理探针/板子归属。
 - 解决方案窗口（单窗口多工程）只做了映射逻辑/回退实现，未在真实解决方案工程上验证；文档建议多板调试使用一工程一窗口。
 - 最小化/隐藏窗口场景下的窗口标题/进程映射未测试；窗口标题为尽力元数据，路由不依赖它。
@@ -202,7 +223,7 @@ v0.1.1 曾通过直接启动桥接器（stdio JSON-RPC）在 CH592F 测试工程
 - **未做反向对照**：未把 `mrsplugin.build.progressbarType` 改回 `Progress Window` 做对照构建；默认会创建独立进度窗口的结论来自 MRS 源码检查及用户此前反馈。
 - **未做屏幕录制/人工目视**：窗口监控基于 100ms 采样的可见顶层窗口/前台窗口；未捕获隐藏窗口、亚采样间隔内的瞬态窗口或纯屏幕提示，实际体感需用户确认。
 - **未在 DSH 完整重启后回归**：通过切换插件条目使新 bridge 进程生效；未做完整退出重启后的持久化验证。
-- **未验证真实多 MRS 窗口与多板硬件**：v0.2.0 已用真实单 MRS 窗口 + 两个模拟 MRS SSE 实例验证发现/映射/路由/任务/并发；测试环境只有一个真实 MRS 窗口且没有 WCH-Link，真实双窗口进程映射、多芯片/多板子同步调试与硬件级同步未验证（详见第 9 节）。
+- **真实多板硬件/同步调试未验证**：v0.2.0 已用真实单 MRS 窗口、两个模拟 MRS SSE 实例，以及真实双窗口 `CH592F1`/`CH592F2` 验证发现/映射/路由/并发；但仍没有 WCH-Link/多板硬件，真实多芯片/多板子同步调试、逐目标链路与探针归属、硬件级同步未验证（详见第 9 节）。多窗口可共享同一主进程和窗口标题，且复制工程可能重名，操作时需使用 `instanceId` 或工程路径。
 - **未验证非默认 MRS 安装路径**：默认 MRS Python 路径已测试；可通过 `MRS_PYTHON`/`MRS_ROOT` 覆盖，但未对其它路径做实测。
 - **未验证 Web profile 或自定义 DSH_HOME**：仅在 Desktop profile 上安装验证。
 - **未逐一验证 MRS 的全部 87 个工具**：覆盖了常用只读查询、工程结构/属性、编辑、编译；新建工程、下载、调试、驱动/外部工具、属性写入等未逐一验证。
