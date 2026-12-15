@@ -6,7 +6,8 @@
 
 - Windows 10/11。
 - MounRiver Studio 3（MRS 3）已安装并已打开要操作的工程。
-- 后台静默编译额外需要：工程已有 `obj/makefile`（此前在 MRS 中成功构建过），以及 Git for Windows 的 `usr\bin`（生成 makefile 使用 `cmp`/`tr`/`sort`/`mv`）。桥接器会自动探测常见路径；缺失时构建日志会说明。
+- 建议的 MRS 设置：将 `mrsplugin.build.progressbarType` 设为 `Notification`（默认的 `Progress Window` 会在编译时创建独立进度窗口）。插件不会自动修改该设置。
+- 仅当使用可选的 `mrs-silent-build` 备用工具时，额外需要：工程已有 `obj/makefile`、MRS 自带 make/工具链、Git for Windows 的 `usr\bin`（`cmp`/`tr`/`sort`/`mv`）。
 - DeepSeek Harness 已安装，且当前版本支持 profile 插件。当前验证版本：**DSH 0.3.0-rc.2**。
   本包的 `package.json` 声明了：
 
@@ -97,7 +98,7 @@ Copy-Item "C:\path\to\dsh-mrs-ide\skills\mrs-ide\SKILL.md" "$env:USERPROFILE\.ds
 | `MRS_PYTHON` | 带 `requests` 的 Python 解释器完整路径 | `C:/MounRiver/MounRiver_Studio3/resources/app/resources/win32/components/WCH/Others/Python/default/python.exe` |
 | `MRS_BRIDGE` | `mrs_sse_bridge.py` 的完整路径 | 自动扫描 `%USERPROFILE%\.dsh\profiles\*\node_modules\dsh-mrs-ide\bridge\mrs_sse_bridge.py`，也检查 `DSH_HOME` 下的 profiles |
 | `MRS_IDE_MCP_PORT` | 强制指定 MRS IDE MCP 端口 | 自动发现（状态文件 + MRS 进程监听端口 + `/health` 验证） |
-| `MRS_ROOT` | 非默认安装路径的 MRS 根目录（静默构建用） | 从正在运行的 MRS 进程路径自动探测，回退 `C:\MounRiver\MounRiver_Studio3` |
+| `MRS_ROOT` | 非默认安装路径的 MRS 根目录（仅可选的 `mrs-silent-build` 使用） | 从正在运行的 MRS 进程路径自动探测，回退 `C:\MounRiver\MounRiver_Studio3` |
 
 也可以直接编辑安装后包中的 `cordis.patch.yml`，把默认路径/端口写死。注意：从 GitHub 或插件市场重新安装/更新插件时，该文件可能被覆盖；长期配置建议使用环境变量。
 
@@ -117,7 +118,7 @@ Copy-Item "C:\path\to\dsh-mrs-ide\skills\mrs-ide\SKILL.md" "$env:USERPROFILE\.ds
    然后调用 `mcp__mrs_ide__ide-get-root-type`、`mcp__mrs_ide__ide-get-projectToOperate`。
 3. 确认 skill 目录中有 `mrs-ide`。
 4. 只读验证通过后，再进行任何用户要求的编辑/编译/下载操作。
-5. 若用户授权测试编译，可加载 `mrs-silent-build` 与 `ide-get-task-status`，默认应走后台静默 make 构建；首次构建或缺少 `obj/makefile` 时先确认构建文件来源，参考 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 第 8 节。
+5. 编译前确认 MRS 设置 `mrsplugin.build.progressbarType` 为 `Notification`；若用户授权测试编译，加载 `ide-build-project` 与 `ide-get-task-status`，应走 MRS 原构建流程。若编译时窗口跳到前台，参考 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 第 8 节。
 
 ## 6. 卸载
 

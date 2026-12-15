@@ -98,7 +98,7 @@ multiple MRS IDE MCP endpoints are running ([...]); set MRS_IDE_MCP_PORT to choo
 
 ### 4.2 任务提交后一直没有终态
 
-- 按任务类型轮询：本地静默构建（提交文本写“本地静默构建任务”）可 2-3 秒一次；MRS 内部任务保持 ≥10 秒间隔。
+- MRS 内部任务保持 ≥10 秒间隔；只有显式使用可选 `mrs-silent-build` 时，其本地任务（提交文本写“本地静默构建任务”）才可 2-3 秒一次。
 - 设置合理超时；先查询 `ide-get-task-status`；不要自动重复提交有副作用的调用。
 - 若 MRS 被关闭/重载，旧 taskId 可能不再有效；确认任务是否实际完成，再决定是否重新执行。
 
@@ -116,60 +116,50 @@ MRS 工具返回 `任务已提交 (ID: ...)` 只表示已入队。必须轮询�
 
 ## 6. MRS 窗口不能被切到前台
 
-本插件和桥接器不会激活焦点、切换窗口或发送键鼠输入。编译默认使用不经过 MRS 界面的静默 make 构建；如果编译时仍有窗口弹出，请先看第 8 节（可能是首次构建/缺 makefile 触发的 MRS 回退、`ide-build-all`，或另一个程序的行为）。
+本插件和桥接器不会激活焦点、切换窗口或发送键鼠输入。编译默认使用 MRS 自身构建流程；如果编译时窗口弹到前台，最常见原因是 MRS 默认的独立构建进度窗口。请按第 8 节将 MRS 的 `mrsplugin.build.progressbarType` 改为 `Notification`。不要用静默 make 或窗口自动化来绕开；这些属于用户明确要求时才启用的备用方案。
 
 ## 7. 同时使用 MRS 内置 Agent
 
 同一 MRS 工程/窗口如果同时被 MRS 内置 Agent 和 DSH 操作，可能发生编辑、编译、调试状态冲突。建议一次只让一个 Agent 操作同一工程；或至少在写操作前确认另一方空闲。
 
-## 8. 静默构建与窗口弹窗
+## 8. 编译时窗口跳到前台 / 可选静默构建
 
-### 8.1 编译时弹出了 MRS 窗口
+### 8.1 编译时 MRS 窗口或进度窗口跳到前台（先改这个设置）
 
-正常路径（`mrs-silent-build`，或 `obj/makefile` 存在时的 `ide-build-project` / `ide-rebuild-project`）使用隐藏的本地 `make` 进程，不会调用 MRS 构建命令。若仍看到窗口：
+最常见的原因是 MRS 默认的独立构建进度窗口：
 
-1. 确认没有调用 `ide-build-all`：它目前不映射到静默构建，仍会走 MRS 构建界面。
-2. 确认工程存在 `obj/makefile`。缺失时旧工具名会回退到 MRS 构建，从而可能显示 MRS 窗口。此时请让用户在 MRS 中构建一次生成 makefile，或取得许可后再回退；`mrs-silent-build` 在缺 makefile 时会直接报错，不会触碰界面。
-3. 如果是首次构建、删除过 `obj`，或刚改过 `.cproject`/工程构建属性，MRS 需要重新生成 makefile，这一步可能只能由 MRS 完成。先告知用户，不要自行切前台或用窗口自动化。
-4. 如果既不是 `ide-build-all` 也不是缺 makefile，检查是否有 MRS 内置 Agent、其它 AI 会话或外部脚本在同时编译/操作 MRS；同一窗口不要并发驱动。
+- `mrsplugin.build.progressbarType` 未设置时默认是 `"Progress Window"`；MRS 构建会通过 `MRSModalProgressbar` / `createProgressWindow` 创建独立进度窗口。
+- 把它改为 `"Notification"`：
+  - MRS 界面：**Settings → Build → ProgressBar Type → Notification**；
+  - 或编辑 MRS 用户 `settings.json`（`%APPDATA%\MounRiver Studio 3\User\settings.json`）：
 
-### 8.2 报错 `obj/makefile not found`
+    ```json
+    "mrsplugin.build.progressbarType": "Notification"
+    ```
 
-静默构建不会凭空生成 makefile。处理方式：
+- 实测（2026-12-15，CH587W 工程）：设置 `Notification` 后，原 MRS 增量构建成功（2.274s，`make -j16 all`），构建期间 100ms 窗口监控未发现新窗口出现，前台窗口也保持不变。MRS 的 Build Output 面板仍可能在 MRS 内部更新，但本次没有抢前台。
+- MRS 升级后设置名/内部实现可能变化，需重新确认。
+- 不要用 `SetForegroundWindow`、窗口自动化或擅自改用静默 make 来“解决”；先确认该设置。
 
-- 请用户在 MRS 中打开工程并执行一次构建（或让工程构建配置重新生成）；
-- 若用户明确允许弹窗，可改用一次旧工具名/MRS 构建生成 makefile，之后再恢复静默构建；
-- 不要手工伪造或改写 makefile。
+### 8.2 改成 Notification 后仍然有窗口弹出
 
-### 8.3 报错缺少 `cmp`/`tr`/`sort`/`mv` 或 "Git usr/bin not found"
+1. 确认没有调用 `ide-build-all`（它仍走 MRS 构建界面）。
+2. 检查是否有 MRS 内置 Agent、其它 AI 会话、用户手动操作或外部脚本在同时编译/操作 MRS。
+3. 记录弹出窗口的标题、所属进程和出现时机；不同窗口来源不同（MRS 主窗口、进度窗口、控制台窗口等），不要直接猜测。
+4. 若需要严格无窗口，可在用户明确同意后使用可选 `mrs-silent-build`（见 8.4）；不要未经同意切换构建方式。
 
-MRS 生成的 makefile 会调用类 Unix 工具，MRS 通常借助 Git for Windows 提供它们。桥接器会自动查找 `Program Files\Git\usr\bin`、`Program Files (x86)\Git\usr\bin`、`%LOCALAPPDATA%\Programs\Git\usr\bin` 以及 `git.exe` 对应路径。
+### 8.3 下载/调试仍可能显示 MRS 界面
 
-- 安装 Git for Windows 后重试；
-- 若已安装但不在上述路径，确认 `git` 在 DSH 进程的 PATH 中，或将其 `usr\bin` 加入系统/用户 PATH 后重启 DSH；
-- 此问题通常导致 make 在生成 `.compile_*_flags` 或源文件列表时失败；构建日志会显示缺失命令。
+下载/烧录和调试没有做静默化，仍由 MRS 的下载流程/调试会话执行，可能显示或激活 MRS 窗口；`Notification` 设置只覆盖构建进度窗口。相关操作必须先获得用户授权并检查 WCH-Link。
 
-### 8.4 找不到 MRS 或工具链
+### 8.4 可选 `mrs-silent-build` 的常见错误
 
-- 桥接器优先通过正在运行的 `MounRiver Studio 3.exe` 路径定位 MRS 根目录，其次回退 `C:\MounRiver\MounRiver_Studio3`；
-- 非默认安装路径可设置 `MRS_ROOT`（需要让 DSH Host/桥接进程看到；参考 [INSTALL.md](INSTALL.md) 第 4 节和插件 `cordis.patch.yml`）后重载插件；
-- 工具链缺失时检查 MRS 安装是否完整、makefile 中要求的编译器前缀（如 `riscv-wch-elf-gcc`）是否存在于 MRS 的 `Toolchain` 目录。
-
-### 8.5 警告 `.cproject is newer than obj/makefile`
-
-说明工程构建配置在上次生成 makefile 后发生了变化。桥接器仍会使用旧 makefile 编译，结果可能不符合新配置：
-
-1. 先如实告知用户该警告；
-2. 让用户在 MRS 中重新生成构建文件/构建一次（可能弹窗）；
-3. 之后静默构建会使用新的 makefile。
-
-### 8.6 "A silent build is already running"
-
-桥接器同一时间只允许一个静默构建。等待当前任务轮询到终态后再发起新构建，避免两个 `make` 同时写同一 `obj` 目录。
-
-### 8.7 静默构建日志被截断
-
-任务日志仅回报最后约 12000 字符。如果失败原因在更早位置，请直接在工程 `obj` 目录下查看生成物/错误，或缩小构建范围后重试；不要把截断日志当作完整输出。
+- **报错 `obj/makefile not found`**：该备用工具不会凭空生成 makefile。请先用 MRS 正常构建一次生成/刷新 makefile；不要手工伪造或改写 makefile。
+- **缺少 `cmp`/`tr`/`sort`/`mv` 或 "Git usr/bin not found"**：MRS makefile 需要 Git for Windows 的 `usr\bin`。安装 Git for Windows，或确保 `git.exe` 对应路径可被桥接器探测到。
+- **找不到 MRS 或工具链**：桥接器优先从正在运行的 `MounRiver Studio 3.exe` 路径推导，其次回退 `C:\MounRiver\MounRiver_Studio3`；非默认路径可设置 `MRS_ROOT`（参考 [INSTALL.md](INSTALL.md) 第 4 节）后重载插件。工具链按 makefile 中的 `*-gcc` 前缀在 MRS `Toolchain` 目录定位。
+- **警告 `.cproject is newer than obj/makefile`**：构建配置在生成 makefile 后变化；桥接器仍会用旧 makefile。请让 MRS 重新生成构建文件后再使用备用工具。
+- **"A silent build is already running"**：备用工具一次只允许一个构建；等当前任务终态后再试。
+- **日志被截断**：本地任务日志只保留最后约 12000 字符；更早的错误请查看构建输出或缩小范围重试。
 
 ## 9. 其它
 

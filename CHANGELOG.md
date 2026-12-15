@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.2 — 2026-12-15
+
+Restored the original MRS build flow as the default and identified the source of foreground build windows.
+
+- Bridge:
+  - Removed the automatic silent-make routing for `ide-build-project` / `ide-rebuild-project`; these now always forward to MRS's own build flow. `mrs-silent-build` remains as an explicit optional fallback only.
+  - Updated MCP instructions and tool description to make the original MRS build path and the optional fallback clear.
+- MRS build window investigation:
+  - MRS's default `mrsplugin.build.progressbarType = "Progress Window"` maps to the `MRSModalProgressbar` view and calls `createProgressWindow()` to create a separate build-progress window.
+  - Setting `"mrsplugin.build.progressbarType": "Notification"` avoids that window. A controlled original-MRS incremental build of the active CH587W project succeeded (2.274s, `make -j16 all`); 100ms window/foreground monitoring recorded no new windows and no foreground change during the build.
+  - Documented the setting, the mechanism, and the fact that `ide-build-all`, download, and debug are not silenced by it.
+- Skill, `AGENTS.md`, README, and docs updated to recommend original MRS builds + Notification progress; local-make fallback is now opt-in only.
+- Verification updated; see `docs/VERIFICATION.md`.
+
 ## 0.1.1 — 2026-12-15
 
 Background silent builds without bringing the MRS window forward.

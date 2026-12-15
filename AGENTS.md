@@ -12,13 +12,13 @@ If a user points you at this repository, they want you to help install and/or us
   - registers MCP server `mrs_ide` by launching `bridge/mrs_sse_bridge.py` through the official `@deepseek-ai/dsh-mcp-client` over stdio;
   - registers the bundled `mrs-ide` skill with the DSH skill registry (`index.js`).
 - The skill text: [`skills/mrs-ide/SKILL.md`](skills/mrs-ide/SKILL.md).
-- A standard stdio MCP server (`bridge/mrs_sse_bridge.py`) that bridges to MRS's local legacy HTTP+SSE `mrs-ide-tools` endpoint and adds a bridge-local silent build tool.
+- A standard stdio MCP server (`bridge/mrs_sse_bridge.py`) that bridges to MRS's local legacy HTTP+SSE `mrs-ide-tools` endpoint and adds an optional bridge-local local-make fallback tool (`mrs-silent-build`).
 
-The bridge exposes MRS's 87 IDE tools plus the bridge-local `mrs-silent-build` tool (88 total) as native DSH tools named `mcp__mrs_ide__<rawName>`, loaded on demand. When a project has `obj/makefile`, the bridge routes `ide-build-project` / `ide-rebuild-project` to the same silent local make build instead of invoking the MRS build UI.
+The bridge exposes MRS's 87 IDE tools plus the optional `mrs-silent-build` tool (88 total) as native DSH tools named `mcp__mrs_ide__<rawName>`, loaded on demand. Compilation defaults to MRS's own build flow (`ide-build-project` / `ide-rebuild-project`); the bridge does not replace those tools with local make. To avoid MRS's separate build-progress window taking the foreground, set MRS's `mrsplugin.build.progressbarType` to `"Notification"` (see 6.3).
 
 ## 2. Non-negotiable safety rules
 
-1. **Never bring the MRS window to the foreground.** Do not use `SetForegroundWindow`, `AppActivate`, keyboard/mouse automation, UI scripting, screen clicking, or MRS CLI. All MRS operations must go through the `mcp__mrs_ide__*` tools. The bridge itself only talks to loopback HTTP. Use the silent build path for compilation. If `obj/makefile` is absent, a first MRS build may be needed; ask the user before triggering anything that can raise the MRS window.
+1. **Never bring the MRS window to the foreground.** Do not use `SetForegroundWindow`, `AppActivate`, keyboard/mouse automation, UI scripting, screen clicking, or MRS CLI. All MRS operations must go through the `mcp__mrs_ide__*` tools. The bridge itself only talks to loopback HTTP. For compilation, use MRS's own build tools by default; do not switch to a local make path unless the user explicitly asks for it. If MRS's build progress window jumps to the foreground, check/ask the user to set `mrsplugin.build.progressbarType` to `"Notification"` (section 6.3).
 2. **Never flash, erase, read-protect, or start/stop debugging without explicit user permission.** Check WCH-Link status first when those operations are requested.
 3. **Do not change the user's active MRS project accidentally.** Always call `ide-get-root-type` and `ide-get-projectToOperate` before project operations. If there are multiple projects or MRS windows and the target is unclear, ask the user.
 4. **Treat MRS `mrs-ide-tools` as an internal, unauthenticated local interface.** Do not expose it to other machines. Do not print or share its port more widely than necessary.
@@ -33,7 +33,8 @@ Check these before installing or operating. Ask the user for anything you cannot
 
 - Windows host.
 - MounRiver Studio 3 is installed and **running with the target project open**.
-- For silent builds: the project must already have a generated `obj/makefile` (from at least one prior MRS build). The bridge also needs MRS's bundled make/toolchain and Git for Windows `usr\bin` (for `cmp`/`tr`/`sort`/`mv` used by MRS makefiles); it auto-detects these and reports missing pieces in the build log.
+- For builds: recommended MRS user setting `"mrsplugin.build.progressbarType": "Notification"` so MRS's build progress does not open a separate foreground window. Do not change this setting silently; tell the user what it does or ask them to change it.
+- Only if the user explicitly requests the optional local-make fallback: the project must already have a generated `obj/makefile` (from at least one prior MRS build), and the bridge needs MRS's bundled make/toolchain and Git for Windows `usr\bin` (for `cmp`/`tr`/`sort`/`mv`).
 - DSH is installed and supports profile plugins. This release is tested on **DSH 0.3.0-rc.2**; the manifest declares `engines.dsh: ^0.3.0-rc.2`. If the host refuses due to version, report the incompatibility instead of forcing installation.
 - Python available for the bridge. Default is MRS's bundled Python:
   `C:\MounRiver\MounRiver_Studio3\resources\app\resources\win32\components\WCH\Others\Python\default\python.exe`
@@ -98,7 +99,7 @@ Use read-only checks first. Do not edit or build unless the user asked for it.
    - Call `mcp__mrs_ide__ide-get-root-type` and `mcp__mrs_ide__ide-get-projectToOperate`.
    - Expected: a root type such as "单工程 <name>" and the active project path. If the root type is a solution or source-only folder, follow the skill/ask the user.
    - `mcp__mrs_ide__ide-get-installed-toolchain` is a safe read-only check of MRS toolchains.
-   - For silent build verification (only if the user authorizes a build), load `mrs-silent-build` and `ide-get-task-status`.
+   - For build verification (only if the user authorizes a build), load `ide-build-project` and `ide-get-task-status`; check the user's MRS setting `mrsplugin.build.progressbarType` is `Notification` first if they want to avoid a foreground build-progress window.
 3. Confirm the `mrs-ide` skill is available. If it is not, tell the user and use the manual skill-copy fallback from section 4.
 4. For async project queries, follow section 6.2. Do not call a project tool and assume the returned task ID means completion.
 
@@ -110,7 +111,7 @@ If the MCP server is disconnected: check that MRS is running with a project open
 
 - Load the `mrs-ide` skill (`skill` tool) before doing MRS work if it is available.
 - MRS tools are exposed as `mcp__mrs_ide__<rawName>`, but are **on-demand**: first call `mcp__mrs_ide__load_tools` with the raw names you need.
-- Do not load the whole catalog (87 MRS tools + `mrs-silent-build`) "just in case"; load the minimum for the current task.
+- Do not load the whole catalog (87 MRS tools + optional `mrs-silent-build`) "just in case"; load the minimum for the current task.
 - Every project task starts with `ide-get-root-type`, then `ide-get-projectToOperate`.
 - Use the project path returned by `ide-get-projectToOperate`; do not assume the current DSH workspace is the MRS project.
 - Do not call MRS GUI/CLI. Do not switch MRS projects or open views unless the user asked for that exact state change.
@@ -126,9 +127,8 @@ Many project tools immediately return text like:
 Rules:
 
 - Extract the identifier from the text (it is not a structured field).
-- Poll `mcp__mrs_ide__ide-get-task-status` with `{"taskId": "<id>"}`.
-  - Use **2-3 seconds** for local silent build tasks (`mrs-silent-build`, or silent-routed `ide-build-project` / `ide-rebuild-project`; their submission text says "本地静默构建任务").
-  - Use **at least 10 seconds** for MRS-internal tasks (their submission text still says "查询间隔不少于 10 秒").
+- Poll `mcp__mrs_ide__ide-get-task-status` with `{"taskId": "<id>"}` at intervals of **at least 10 seconds** for MRS tasks (including the default `ide-build-project` / `ide-rebuild-project`).
+  - Only if the user explicitly requested the optional `mrs-silent-build` fallback: its local task submission text says "本地静默构建任务" and may be polled every 2-3 seconds.
 - Continue until the status is `success` or `failed` (or a comparable terminal state).
 - If the status contains `waiting_user`, stop polling immediately and tell the user to confirm/save in the MRS UI. Do not loop permanently or bypass it.
 - Submission is not completion. Never report success before polling a terminal state.
@@ -140,10 +140,10 @@ Rules:
 - View/read first; make the minimum change.
 - Use `mcp__mrs_ide__ide-edit` with `filePath`, `oldString`, and `newString`; poll its task. Confirm the file content afterward.
 - If `ide-edit` fails, report the failure; do not edit MRS project files through a filesystem tool to "work around" it (unless the user explicitly asks for a non-MRS edit).
-- Prefer silent background builds. Load `mrs-silent-build` and `ide-get-task-status`; call `mrs-silent-build` with optional `projectPath` and `clean` (`false` incremental, `true` clean rebuild), then poll to completion. It reads the project's `obj/makefile` and runs MRS's make/toolchain in a hidden local process; it does not invoke MRS UI or raise the MRS window.
-- Legacy compatibility: `ide-build-project` / `ide-rebuild-project` are transparently routed to the same silent make build when `obj/makefile` exists. `ide-build-all` is not routed and still uses MRS UI.
-- If `obj/makefile` is missing: `mrs-silent-build` fails clearly; legacy build tools fall back to an MRS UI build that may raise the MRS window. If the user wants no window, have them build once in MRS (or obtain explicit consent for a foreground MRS build) before using the legacy tools.
-- If `.cproject` is newer than `obj/makefile`: the bridge warns and still uses the existing makefile. After changes to `.cproject` or build properties, have MRS regenerate the makefile.
+- Build with MRS's own flow by default: load `ide-build-project` / `ide-rebuild-project` and `ide-get-task-status`; call the build tool and poll to completion. Use `ide-rebuild-project` for a clean rebuild; `ide-build-all` for all projects only if the user asked for that.
+- **Avoid the build progress window taking the foreground**: MRS's default `mrsplugin.build.progressbarType` is `"Progress Window"`, which creates a separate build-progress dialog (`MRSModalProgressbar` / `createProgressWindow`). Set it to `"Notification"` (MRS Settings → Build → ProgressBar Type → Notification, or the user's MRS `settings.json`) to use in-window notifications instead. Verified in a controlled build of the active CH587W project: original MRS build succeeded and no new window or foreground change was observed. The bridge does not modify this setting automatically.
+- Optional local-make fallback (only when the user explicitly asks for it): load `mrs-silent-build` and `ide-get-task-status`; call `mrs-silent-build` with optional `projectPath` and `clean` (`false` incremental, `true` clean rebuild) and poll. It runs the generated `obj/makefile` in a hidden local process and does not use MRS's build flow. It requires `obj/makefile`, MRS make/toolchain, and Git for Windows `usr\bin`. Do not use it as the default or as a silent substitute without the user's agreement.
+- If using the optional fallback and `obj/makefile` is missing or `.cproject` is newer than it, report the issue; have MRS regenerate the makefile through its normal build flow. Do not hand-edit makefiles.
 - If the build fails, stop before any download/debug step and report the actual errors/warnings.
 - The skill contains the full workflow.
 
@@ -152,6 +152,7 @@ Rules:
 - Only when the user explicitly asks to flash/erase/debug.
 - Check WCH-Link with `ide-check-link-status` first; stop and report if no link is found.
 - Use `ide-check-mcu-type-match` / `ide-check-before-debug` as appropriate.
+- Downloading/flashing and debugging are not made silent: they run through MRS's download/debug flows and may display or raise MRS UI. They are not covered by the build-progress notification setting; tell the user this limitation.
 - Never leave the user's hardware in an unintended state; follow the user's limits.
 - No auto-clicking the MRS UI; if MRS asks for confirmation in a modal, tell the user.
 
@@ -166,7 +167,7 @@ See [README.md](README.md) and [docs/INSTALL.md](docs/INSTALL.md) for detail. En
 - `MRS_PYTHON`: path to a Python interpreter with `requests` (defaults to MRS's bundled Python).
 - `MRS_IDE_MCP_PORT`: force the target MRS IDE MCP port.
 - `MRS_BRIDGE`: override the bridge script path if the automatic profile scan cannot find it.
-- `MRS_ROOT`: optional override for a non-standard MRS installation path used by silent builds; normally auto-detected from the running MRS process.
+- `MRS_ROOT`: optional override for a non-standard MRS installation path, used only by the optional `mrs-silent-build` fallback; normally auto-detected from the running MRS process.
 
 These are evaluated at DSH Host startup/mount. If you edit the installed package's `cordis.patch.yml`, explain to the user that plugin updates may overwrite it. Prefer setting environment variables before launching DSH for machine-specific paths.
 
@@ -179,12 +180,12 @@ Read [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) before proposing fixes. 
 - **Multiple endpoints** → set `MRS_IDE_MCP_PORT`.
 - **Python / requests error** → verify default MRS Python path or set `MRS_PYTHON`.
 - **Skill missing** → reload plugin/restart DSH; as a fallback copy `skills/mrs-ide/SKILL.md` into the user's `~/.dsh/skills/mrs-ide/` directory.
-- **Silent build says `obj/makefile` not found** → the project has not been built in MRS yet, or the build config needs regeneration. A first MRS build is required; tell the user, or ask permission for an MRS UI build. Do not delete/rewrite makefiles manually.
-- **Silent build fails with missing `cmp`/`tr`/`sort`/`mv` or "Git usr/bin not found"** → Git for Windows is not installed/detected; install Git for Windows or ensure its `usr\bin` is available. The bridge adds it automatically when it can find it.
-- **Silent build cannot locate MRS/toolchain** → verify MRS installation, or set `MRS_ROOT`; do not start MRS via automation.
-- **Silent build warns `.cproject is newer than obj/makefile`** → build configuration changed after the makefile was generated; have the user rebuild/regenerate via MRS before relying on the output.
-- **"A silent build is already running"** → wait for the current task to finish; do not start parallel builds on the same project.
-- **`ide-build-project` opened the MRS window** → likely `obj/makefile` was missing (or active-project resolution failed) and it fell back to MRS, or `ide-build-all` was called. Use `mrs-silent-build` (and ensure the makefile exists) when silence is required.
+- **MRS build window jumps to the foreground** → check the user's MRS setting `mrsplugin.build.progressbarType`; if it is unset or `"Progress Window"`, ask the user to set it to `"Notification"`. Do not silently switch to `mrs-silent-build`; that is a separate opt-in fallback.
+- **MRS build succeeded but output panel appeared** → normal MRS behavior; focus should stay where it was when using Notification. Do not try to hide/minimize the MRS window via automation.
+- **Optional `mrs-silent-build` says `obj/makefile` not found / missing `cmp`/`tr`/`sort`/`mv` / cannot locate MRS/toolchain** → this optional fallback needs an existing MRS-built makefile, Git for Windows `usr\bin`, MRS make/toolchain, and optionally `MRS_ROOT`; report the missing prerequisite and use MRS's normal build if the user agrees.
+- **Optional `mrs-silent-build` warns `.cproject` is newer than `obj/makefile`** → have MRS regenerate the makefile before relying on the fallback's output.
+- **"A silent build is already running"** → wait for the current optional task to finish; do not start parallel builds.
+- **Flashing/debugging showed or raised MRS UI** → expected: those flows are not silenced by this plugin; require explicit authorization and WCH-Link.
 - **`waiting_user`** → stop polling and relay the MRS UI confirmation request to the user.
 - **No WCH-Link** → hardware connection/driver issue; don't attempt flashing/debugging.
 
@@ -200,7 +201,7 @@ Do not try to solve MRS connection problems by starting a foreground MRS instanc
 
 - `cordis.patch.yml` — MCP client + skill rows.
 - `index.js` — registers the bundled `mrs-ide` skill.
-- `bridge/mrs_sse_bridge.py` — MCP stdio ↔ MRS legacy SSE bridge, plus local silent make builds.
+- `bridge/mrs_sse_bridge.py` — MCP stdio ↔ MRS legacy SSE bridge, plus optional local-make fallback.
 - `skills/mrs-ide/SKILL.md` — the skill (also installed automatically).
 - `docs/` — installation, usage, protocol, troubleshooting, verification.
 - `package.json` — DSH bundle manifest and compatibility (`engines.dsh`).
@@ -212,7 +213,7 @@ When you finish, report:
 - whether the plugin and skill are installed/active (and how you verified);
 - the MRS root project and path you operated on;
 - exactly what tool calls you ran and their resulting task states;
-- whether builds were silent; if a legacy build fell back to MRS UI, say so explicitly;
+- whether builds used MRS's own build flow or the optional silent fallback; if a build-progress window appeared or stole focus, say so explicitly, along with the observed MRS `mrsplugin.build.progressbarType` setting;
 - any files changed and build results (if the user authorized edits/builds);
 - what remains untested or blocked (e.g. no WCH-Link, waiting for user confirmation).
 
