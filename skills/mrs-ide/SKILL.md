@@ -12,6 +12,7 @@ description: "Control one or more MounRiver Studio 3 (MRS) instances through DSH
 ## 先决条件与工具加载
 
 - MRS 正在运行，并已打开要操作的工程。多芯片/多板子时，建议**每个目标工程单独一个 MRS 窗口**（这样工程 ↔ MRS 实例 ↔ SSE 才能严格一一对应）。
+- 若 MRS 尚未运行且需要打开工程（如用户要求打开工程/启动 MRS），按下一节“启动 MRS 并打开工程”操作；这不是擅自改变 MRS 状态。
 - 工具是**按需加载**的：使用前先调用 `mcp__mrs_ide__load_tools`，参数是原始工具名数组。多实例任务建议先加载：
 
 ```json
@@ -20,8 +21,29 @@ description: "Control one or more MounRiver Studio 3 (MRS) instances through DSH
 
 - `mrs-discover` 是桥接器内置的只读发现工具，无需 MRS 窗口已有活动工程也可调用（但 `tools/list` 需要至少一个可连接的 MRS 实例）。
 - MRS 工具（包括 `mrs-discover` 之外的约 87 个 IDE 工具）的输入 schema 都额外支持可选参数 `mrsTarget`。加载后按 `mcp__mrs_ide__<原始工具名>` 调用；下面提到工具时使用原始名。
-- `mrs-silent-build` 已标记为**弃用（DEPRECATED）**，仅为向后兼容保留；**不要使用**。本地 make 构建不再作为工作流的一部分，编译一律使用 `ide-build-project` / `ide-rebuild-project`。
-- 如果桥接器报告找不到 MRS、连接失败或映射冲突，先停下来告诉用户检查 MRS 是否运行、窗口/工程是否正确；不要自行切换工程、打开窗口或改用窗口自动化。
+- `mrs-silent-build` 已标记为**弃用（DEPRECATED）**，仅为向后兼容保留；**不要使用**。本地 make / 直接 GCC 构建不再作为工作流的一部分，编译一律使用 `ide-build-project` / `ide-rebuild-project`；若目标仓库另有构建规则（如 `AGENTS.md`），以仓库规则为准。
+- 如果桥接器报告找不到 MRS、连接失败或映射冲突，先停下来告诉用户检查 MRS 是否运行、窗口/工程是否正确；若 MRS 未启动且需要打开工程，可按下一节启动/打开；否则不要自行切换工程、打开窗口或改用窗口自动化。
+
+## 启动 MRS 并打开工程（当MRS未启动时）
+
+`.wvproj` 的 Windows 文件关联就是 `"C:\MounRiver\MounRiver_Studio3\MounRiver Studio 3.exe" "%1"`，直接以 `.wvproj` 为参数启动 MRS 即可打开工程（0 字节的 `.wvproj` 也能打开，MRS 会按 `.cproject`/`.project` 加载）。
+
+1. **启动 MRS 并传入 `.wvproj`**（等价于双击该文件）：
+
+```powershell
+Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+$exe = 'C:\MounRiver\MounRiver_Studio3\MounRiver Studio 3.exe'
+$proj = 'C:\path\to\Project\Project.wvproj'   # 改成目标工程的 .wvproj
+Start-Process -FilePath $exe -ArgumentList ('"' + $proj + '"') -WorkingDirectory 'C:\MounRiver\MounRiver_Studio3'
+```
+
+   - **关键**：DSH 的 pwsh 环境带有 `ELECTRON_RUN_AS_NODE=1`（DSH 自身使用）。不先清除它，MRS/Electron 会被当作 Node 运行并立即退出（`exit code 0`，没有窗口）。用 `Start-Process -Environment` 或本会话先 `Remove-Item Env:ELECTRON_RUN_AS_NODE`。
+   - 不传参数也可以启动 MRS，再在界面里打开；等待窗口标题出现 `<工程名> - MounRiver Studio`。
+   - 启动 MRS 会创建窗口/可能切到前台，仅在 MRS 未启动且需要打开工程时使用；不要用窗口自动化、MRS CLI 或聚焦/键盘模拟。
+2. **让桥接器连上**：MRS 启动后其 `mrs-ide-tools` MCP 服务才出现。若 `mrs_ide` 仍为 `disconnected`（DSH 启动时 MRS 尚未运行，插件首次发现失败），用 `plugin_manager` 将 `include:mrs-ide-bridge` 先 `enabled:false` 再 `enabled:true`（或重载插件/重启 DSH），然后调用 `mrs-discover`。
+3. **确认工程**：`mrs-discover roots:[...]` 应返回 `instances[]` 与 `mappings[]`（`activeProjectPath`/`activeWvproj`）；单实例可直接用返回的 `instanceId` 作 `mrsTarget`。
+4. **MRS 已运行但工程未打开**：先 `mrs-discover` 看 `unmappedProjects[]`；需要打开时用 `ide-open-project`（提供 `projectPath`/`.wvproj`）打开，再重新 `mrs-discover`。
+5. **2026-12-16 实测**：清除 `ELECTRON_RUN_AS_NODE` 后以 `.wvproj` 启动，窗口标题为 `<工程名> - MounRiver Studio`；重载 `include:mrs-ide-bridge` 后 `mrs-discover` 返回运行实例（如 `mrs-62287`）；`ide-rebuild-project` 成功（日志给出 FLASH/RAM，warnings `[]`）。
 
 ## 多 MRS 发现与映射（多实例任务第一步）
 
@@ -50,7 +72,7 @@ description: "Control one or more MounRiver Studio 3 (MRS) instances through DSH
 
 1. **先发现，后操作**：多实例时每次 MRS 工具调用都要带 `mrsTarget`。推荐用 `instanceId`（如 `mrs-52053`）或 `projectDir`/`.wvproj` 路径；也接受端口、SSE URL、唯一工程名。不要凭猜测选择窗口。**复制工程可能同名**（如 `CH592F1`/`CH592F2` 两个工程的 `.project` 都叫 `CH592F`），多个 MRS 窗口也可能共享同一主进程与相同窗口标题；此时必须用 `instanceId`、端口或工程目录/`.wvproj` 完整路径区分，不要用工程名或窗口标题。
 2. 桥接器会从 `projectPath`/`filePath` 等路径参数以及已记录的任务 ID 推断目标；但**不要依赖推断**：多实例任务请显式传 `mrsTarget`，尤其是编译、下载、调试及其控制工具（这些工具通常没有路径参数）。
-3. 对应用户目标时，把用户说的芯片/板子/工程名与 `mappings` 对应起来。若 `mappings` 中找不到目标，检查 `unmappedProjects`：在磁盘上找到但未打开的工程无法直接操作，应告知用户“请在 MRS 中新建/打开该工程的窗口”，然后重新 `mrs-discover`。不要擅自用 `ide-open-project` 改变 MRS 状态，除非用户明确要求。
+3. 对应用户目标时，把用户说的芯片/板子/工程名与 `mappings` 对应起来。若 `mappings` 中找不到目标，检查 `unmappedProjects`：在磁盘上找到但未打开的工程无法直接操作；用户明确要求打开时可用 `ide-open-project` 或按“启动 MRS 并打开工程”启动 `.wvproj`，否则告知用户“请在 MRS 中新建/打开该工程的窗口”，然后重新 `mrs-discover`。
 4. 若 `warnings` 出现多实例争用同一工程、映射歧义，或 `mrsTarget` 匹配多个实例，**停止并询问用户**，不要随机选一个。
 5. 增删 MRS 窗口、切换活动工程、MRS 重启或发现端口变化后，重新调用 `mrs-discover`；目标解析失败时也可重新发现。
 6. **一对一限制**：映射以每个 MRS 窗口的**当前活动工程**为准。单工程窗口天然 1:1；解决方案窗口可能把多个工程映射到同一实例（`rootKind=solution`，非严格 1:1），且部分 MRS 工具作用于该窗口的活动工程。多芯片/多板子调试建议一工程一窗口；不要在未确认活动工程时对解决方案窗口批量操作。

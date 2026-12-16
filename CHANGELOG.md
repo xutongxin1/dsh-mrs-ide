@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1 — 2026-12-16
+
+Skill/plugin docs: how to launch MRS and open a `.wvproj` when MRS is not running.
+
+- Skill (`skills/mrs-ide/SKILL.md`):
+  - Added section **“启动 MRS 并打开工程（当MRS未启动时）”**: clear `ELECTRON_RUN_AS_NODE` in the DSH shell (otherwise MRS/Electron starts as Node and exits immediately), launch `MounRiver Studio 3.exe "<path>/<name>.wvproj"` (0-byte `.wvproj` still opens from `.cproject`/`.project`), reload `include:mrs-ide-bridge` if the MCP server was disconnected at DSH startup, then `mrs-discover`.
+  - Clarified the condition is “when MRS is not running”; MRS already running + project not open uses `ide-open-project` when needed.
+  - Deprecated-build wording now defers to repository rules (e.g. `AGENTS.md`) when present.
+- `AGENTS.md`: allowed `.wvproj` launch when MRS is not running; kept the no-CLI/no-window-automation rule.
+- Verification (2026-12-16): launched MRS from DSH pwsh with `Center/CH587W.wvproj` after clearing `ELECTRON_RUN_AS_NODE`; reloaded `include:mrs-ide-bridge`; `mrs-discover` returned `mrs-62287`; `ide-rebuild-project` completed with warnings `[]` for both A and B slot configurations.
+
 ## 0.2.0 — 2026-12-15
 
 Multi-MRS / multi-chip / multi-board support with `.wvproj` discovery and automatic project ↔ MRS instance ↔ SSE mapping.

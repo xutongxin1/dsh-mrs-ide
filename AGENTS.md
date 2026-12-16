@@ -59,7 +59,7 @@ Get-Process -Name 'MounRiver Studio 3' -ErrorAction SilentlyContinue | Select-Ob
 & "C:\MounRiver\MounRiver_Studio3\resources\app\resources\win32\components\WCH\Others\Python\default\python.exe" -c "import requests; print(requests.__version__)"
 ```
 
-Do not start MRS with UI automation just to check. Ask the user to open the target project(s) if they are not open.
+Do not start MRS with UI automation just to check. When MRS is not running and opening a project is needed (for example the user asked you to open the project or start MRS), follow the skill section “启动 MRS 并打开工程（当MRS未启动时）”: clear `ELECTRON_RUN_AS_NODE` in the shell and launch `MounRiver Studio 3.exe "<path>\<name>.wvproj"`; otherwise ask the user to open the target project(s). Never use MRS CLI or keyboard/window automation.
 
 ## 4. Installing the plugin
 
@@ -245,7 +245,7 @@ Read [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) before proposing fixes. 
 - **`mrs-discover` shows zero instances** → MRS not fully started, MRS process name differs, or SSE port not discoverable. Ask the user to check MRS; optionally set `MRS_IDE_MCP_PORTS` to the known port(s), then reload. Do not use GUI automation.
 - **No mapping for a project / mapping missing** → the project may not be open in an MRS window (`unmappedProjects`), the active-project probe failed, or scan roots missed it. Open it in MRS; pass its parent directory in `roots`; re-run `mrs-discover` and check `warnings`.
 - **`mrsTarget` unknown/ambiguous** → use the latest `instanceId`, project directory, or `.wvproj` path from `mrs-discover`; avoid duplicate project names. Re-run discovery after opening/closing/reloading windows.
-- **Target project "not open"** → the bridge found the `.wvproj` on disk but no MRS window has it active. Ask the user to open it in MRS; do not call `ide-open-project` unless explicitly asked.
+- **Target project "not open"** → the bridge found the `.wvproj` on disk but no MRS window has it active. If MRS is not running, follow the skill section “启动 MRS 并打开工程（当MRS未启动时）” to launch it with the `.wvproj`; if MRS is already running, ask the user to open it or use `ide-open-project` when the user explicitly asked; do not call `ide-open-project` unless explicitly asked.
 - **Multiple MRS windows** → no longer an error by default. Call `mrs-discover`, route each call with `mrsTarget`. If you still see "multiple endpoints" errors, the running bridge may be old; reload/reinstall v0.2.0+. If legacy `MRS_IDE_MCP_PORT` is set, remove it for multi-MRS.
 - **Solution window maps several projects to one instance** → expected; active project determines most operations. For multi-board work, use one project per window, or confirm/switch the active project explicitly.
 - **Window title/PID missing or stale** → best-effort metadata only; use `instanceId`/port/project path from `mappings`; rediscover after MRS reload.

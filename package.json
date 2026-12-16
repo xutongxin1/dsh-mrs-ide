@@ -1,6 +1,6 @@
 {
   "name": "dsh-mrs-ide",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness plugin and skill that bridge one or more MounRiver Studio 3 instances into DSH through a local stdio MCP bridge, discover .wvproj projects and map project/instance/SSE for multi-board debugging, while keeping MRS's own build flow and avoiding foreground build-progress windows.",
